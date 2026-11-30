@@ -78,7 +78,7 @@ Grab the latest build from [Releases](../../releases):
 
 ### 2. Deploy
 
-Put the four exes on a Windows host. First run: click **Enable** in the window and accept the UAC prompt (once), then **Connect**; if the window shows a login screen, sign in inside the window.
+Put the five exes in the same folder on a Windows host (Windows 10/11 Pro or higher — Home lacks the RDP hosting the child session needs). First run: click **Enable** in the window and accept the UAC prompt (once), then **Connect**; if the window shows a login screen, sign in inside the window. Fresh child sessions stay free of autostart popups (IM apps and friends); logon-trigger scheduled tasks may still run.
 
 ### 3. Register the MCP server (every harness differs — best to let your agent handle the config)
 
@@ -148,7 +148,7 @@ Full compiler flags: [`.github/workflows/release.yml`](.github/workflows/release
 ```
 omo-pip/       the mini-window control system: sources + architecture docs
 omo-vd-mcp/    virtual-desktop MCP integration base (placeholder; implementation lives in a worktree)
-.github/       release workflow (manual dispatch; builds and publishes the three binaries)
+.github/       release workflow (manual dispatch; builds and publishes the five binaries)
 ```
 
 ## 📄 License

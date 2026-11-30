@@ -93,7 +93,7 @@
 
   <!-- child session -->
   <rect x="1048" y="180" width="336" height="360" rx="12" fill="#edebe3" stroke="#c7c3b6" stroke-dasharray="5 4"/>
-  <text class="overline" x="1072" y="208" fill="#5f6158">SESSION 6 · RDP</text>
+  <text class="overline" x="1072" y="208" fill="#5f6158">CHILD SESSION · RDP</text>
   <text class="box-title" x="1072" y="236">Child-session desktop</text>
   <text class="box-role" x="1072" y="256" fill="#5f6158">real cursor · real focus · real apps</text>
 
