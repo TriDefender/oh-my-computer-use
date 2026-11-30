@@ -43,8 +43,11 @@ jobs:
           & $csc @common /target:winexe @winforms /out:..\dist\omo-pip-keep.exe @hostSources
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $gac = @('/r:' + (Resolve-Gac 'UIAutomationClient'), '/r:' + (Resolve-Gac 'UIAutomationTypes'), '/r:' + (Resolve-Gac 'WindowsBase'))
-          & $csc @common /main:PipUia '/r:System.dll' @winforms @gac /out:..\dist\omo-pip-uia.exe pip-uia.cs session-identity.cs
+          $uiaRef1 = '/r:' + (Resolve-Gac 'UIAutomationClient')
+          $uiaRef2 = '/r:' + (Resolve-Gac 'UIAutomationTypes')
+          $uiaRef3 = '/r:' + (Resolve-Gac 'WindowsBase')
+          Write-Host "uia refs: $uiaRef1 | $uiaRef2 | $uiaRef3"
+          & $csc @common /main:PipUia '/r:System.dll' @winforms $uiaRef1 $uiaRef2 $uiaRef3 /out:..\dist\omo-pip-uia.exe pip-uia.cs session-identity.cs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           # Smoke: the bridge must list the 15 tools, including the newest ones.
