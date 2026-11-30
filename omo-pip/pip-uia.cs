@@ -1,0 +1,1550 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Globalization;
+using System.IO;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Automation;
+
+internal static class PipUia
+{
+    private const int MaxNodes = 160;
+    private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+    private static int nodes;
+
+    // The standard UIA control types keyed by their plain name ("Button"); the
+    // lookup also accepts the "ControlType_Button"/"ControlType.Button" spellings
+    // the tree prints (see LookupControlType).
+    private static readonly Dictionary<string, ControlType> ControlTypes = BuildControlTypes();
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumProc proc, IntPtr param);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hwnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int count);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, StringBuilder text, int count);
+
+    [DllImport("user32.dll")]
+    private static extern int GetDlgCtrlID(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetGUIThreadInfo(uint threadId, ref GuiThreadInfo info);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThreadInfo
+    {
+        public int Size;
+        public uint Flags;
+        public IntPtr Active;
+        public IntPtr Focus;
+        public IntPtr Capture;
+        public IntPtr MenuOwner;
+        public IntPtr MoveSize;
+        public IntPtr Caret;
+        public Rect CaretRect;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int index);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint WTSGetActiveConsoleSessionId();
+
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    [DllImport("shcore.dll")]
+    private static extern int SetProcessDpiAwareness(int value);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDPIAware();
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out Point point);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorInfo(ref CursorInfo info);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(NativePoint point);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+
+    private const uint GaRoot = 2;
+
+    private delegate bool EnumProc(IntPtr hwnd, IntPtr param);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CursorInfo
+    {
+        public int Size;
+        public int Flags;
+        public IntPtr Handle;
+        public Point Position;
+    }
+
+    // POINT exactly as WindowFromPoint expects it (passed by value); distinct
+    // from System.Drawing.Point, which GetCursorPos marshals by out ref.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    // Ceiling for one reply line; the host reader must be able to swallow it whole.
+    private const int MaxJson = 26 * 1024 * 1024;
+
+    // Base64 payload ceiling (~24Mi chars) before the JSON envelope is added.
+    private const int MaxBase64 = 24 * 1024 * 1024;
+
+    // Longest one string field inside an element dict; longer values are clipped
+    // and marked with "<field>Truncated":true so one huge Name cannot dominate the reply.
+    private const int MaxFieldChars = 512;
+
+    private struct Rect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [STAThread]
+    private static int Main()
+    {
+        EnableDpiAwareness();
+        Json.MaxJsonLength = MaxJson;
+        // Optional instance suffix lets a QA build run beside the deployed helper without touching it.
+        string channel = "omo-pip-uia" + (Environment.GetCommandLineArgs().Length > 1 ? "-" + Environment.GetCommandLineArgs()[1] : "");
+        bool created;
+        Mutex mutex = new Mutex(true, channel, out created);
+        if (!created)
+        {
+            return 0;
+        }
+        while (true)
+        {
+            NamedPipeServerStream pipe = null;
+            try
+            {
+                pipe = new NamedPipeServerStream(channel, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.None);
+                // The loop inside relmove watches this pipe for an abort between sends.
+                client = pipe;
+                pipe.WaitForConnection();
+                StreamReader reader = new StreamReader(pipe, Encoding.UTF8);
+                StreamWriter writer = new StreamWriter(pipe, new UTF8Encoding(false));
+                writer.AutoFlush = true;
+                string line = reader.ReadLine();
+                writer.WriteLine(Handle(line == null ? "" : line));
+            }
+            catch (Exception ex)
+            {
+                // A client that vanishes (e.g. the host aborting a move by closing
+                // its end) lands here; the instance is released in finally so the
+                // next client is served instead of seeing "all pipe instances busy".
+                File.AppendAllText(Path.Combine(Path.GetTempPath(), "omo-pip-uia.log"), DateTime.UtcNow.ToString("o") + " " + channel + " " + ex.GetBaseException().Message + "\r\n");
+                Thread.Sleep(50);
+            }
+            finally
+            {
+                client = null;
+                if (pipe != null)
+                {
+                    pipe.Dispose();
+                }
+            }
+        }
+    }
+
+    private static string Handle(string line)
+    {
+        try
+        {
+            Dictionary<string, object> cmd = Json.DeserializeObject(line) as Dictionary<string, object>;
+            if (cmd == null)
+            {
+                return Fail("bad_request", "empty");
+            }
+            string name = Str(cmd, "cmd");
+            if (name == "windows")
+            {
+                return Ok(Windows());
+            }
+            if (name == "rect")
+            {
+                return Ok(RectOf(Hwnd(cmd)));
+            }
+            if (name == "tree")
+            {
+                return Ok(Tree(cmd));
+            }
+            if (name == "shot" || name == "window_shot")
+            {
+                string guard = ChildSessionGuard(cmd);
+                if (guard != null)
+                {
+                    return Fail("not_child_session", guard);
+                }
+                return Ok(Shot(Hwnd(cmd)));
+            }
+            if (name == "screenshot")
+            {
+                string guard = ChildSessionGuard(cmd);
+                if (guard != null)
+                {
+                    return Fail("not_child_session", guard);
+                }
+                return Ok(Screenshot());
+            }
+            if (name == "cursor")
+            {
+                // Read-only: this session's real pointer, never the host's cached injected point.
+                string guard = ChildSessionGuard(cmd);
+                if (guard != null)
+                {
+                    return Fail("not_child_session", guard);
+                }
+                return Ok(Cursor());
+            }
+            if (name == "element_at")
+            {
+                // Read-only: what sits under one screen point. Same guard policy as
+                // the other observation commands.
+                string guard = ChildSessionGuard(cmd);
+                if (guard != null)
+                {
+                    return Fail("not_child_session", guard);
+                }
+                // ElementAt answers with the whole reply itself: a bad point is
+                // Fail("invalid_point") and must never surface as uia_error.
+                return ElementAt(cmd);
+            }
+            if (name == "find")
+            {
+                // Read-only element/window search, same guard policy as element_at.
+                string guard = ChildSessionGuard(cmd);
+                if (guard != null)
+                {
+                    return Fail("not_child_session", guard);
+                }
+                return FindCmd(cmd);
+            }
+            if (name == "hash")
+            {
+                // Read-only pixel fingerprint, same guard policy as element_at.
+                string guard = ChildSessionGuard(cmd);
+                if (guard != null)
+                {
+                    return Fail("not_child_session", guard);
+                }
+                return HashCmd(cmd);
+            }
+            if (name == "relmove")
+            {
+                // The only command that injects input: a bounded closed loop of
+                // relative SendInput mouse moves in this child session. It is
+                // refused anywhere else and never uses an absolute position.
+                string guard = ChildSessionGuard(cmd);
+                if (guard != null)
+                {
+                    return Fail("not_child_session", guard);
+                }
+                return Ok(RelMove(cmd));
+            }
+            return Fail("unknown_cmd", name);
+        }
+        catch (Exception ex)
+        {
+            return Fail("uia_error", ex.GetBaseException().Message);
+        }
+    }
+
+    // ---- relative pointer motion ------------------------------------------------
+    // Measured on this machine (evidence fast-human-1): moved/sent gain is far
+    // from 1:1 and depends on magnitude (about 0.8 at 5 px, 1.0 at 8 px, 2.4 at
+    // 40 px, 2.63 from 200 px up), so the loop is closed on GetCursorPos after
+    // every send and never open-loop.
+    private const uint MouseMoveRelative = 0x0001; // MOUSEEVENTF_MOVE, no ABSOLUTE / VIRTUALDESK
+    private const int RelMaxSendsCap = 24;
+    private const int RelClampPx = 48;        // largest single send per axis, so a long move is a visible path
+    // The predictor is the larger of what was learned and this floor: measured
+    // gain rises with the send cadence (an isolated 48 px send moved ~88 px, the
+    // next one ~113 px), so predicting from the last send alone overshoots and
+    // makes the path double back. With the floor a step can only undershoot.
+    private const double RelFirstGain = 2.5;
+    private const double RelSmallGain = 1.0;  // floor for sends below 8 px (measured 1:1 within +-1 px; 1-2 px sends are attenuated)
+    private const int RelBigPx = 8;           // from this send size on the gain is learned
+    private const double RelSafety = 0.9;     // aim short of the residual, never past it
+    private static NamedPipeServerStream client;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseInput
+    {
+        public int X;
+        public int Y;
+        public uint MouseData;
+        public uint Flags;
+        public uint Time;
+        public IntPtr Extra;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InputUnion
+    {
+        [FieldOffset(0)] public MouseInput Mouse;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Input
+    {
+        public uint Type;
+        public InputUnion Union;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint count, Input[] inputs, int size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool PeekNamedPipe(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, IntPtr buffer, uint length, IntPtr read, out uint available, IntPtr left);
+
+    // True when the host went away or signalled on the pipe: stop moving.
+    private static bool ClientGone()
+    {
+        try
+        {
+            uint available;
+            if (!PeekNamedPipe(client.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, out available, IntPtr.Zero))
+            {
+                return true;
+            }
+            return available > 0;
+        }
+        catch (Exception)
+        {
+            return true;
+        }
+    }
+
+    private static Point Pos()
+    {
+        Point point;
+        if (!GetCursorPos(out point))
+        {
+            throw new InvalidOperationException("GetCursorPos failed");
+        }
+        return point;
+    }
+
+    private static int Sign(int value)
+    {
+        return value > 0 ? 1 : (value < 0 ? -1 : 0);
+    }
+
+    private static int Clamp(int value, int limit)
+    {
+        return value > limit ? limit : (value < -limit ? -limit : value);
+    }
+
+    private static double Distance(int dx, int dy)
+    {
+        return Math.Sqrt((double)dx * dx + (double)dy * dy);
+    }
+
+    // Sends a whole-number step, at least 1 px on an axis that still has a residual.
+    private static int StepSize(double residualOverGain, int residual, int clamp)
+    {
+        if (residual == 0)
+        {
+            return 0;
+        }
+        int size = (int)Math.Round(residualOverGain);
+        if (size == 0)
+        {
+            size = Sign(residual);
+        }
+        return Clamp(size, clamp);
+    }
+
+    // One bounded relative move from the real cursor by (dx,dy). Stops on
+    // convergence (Euclidean residual <= tolerancePx), on a send that moved
+    // nothing, on the send cap, or when the host disconnects/signals. Every
+    // position is read back; the result reports what really happened.
+    private static Dictionary<string, object> RelMove(Dictionary<string, object> cmd)
+    {
+        int dx = Convert.ToInt32(cmd.ContainsKey("dx") ? cmd["dx"] : 0);
+        int dy = Convert.ToInt32(cmd.ContainsKey("dy") ? cmd["dy"] : 0);
+        int maxSends = Math.Max(1, Math.Min(RelMaxSendsCap, Int(cmd, "maxSends", RelMaxSendsCap)));
+        int tolerance = Math.Max(0, Math.Min(4, Int(cmd, "tolerancePx", 2)));
+        int stepMs = Math.Max(0, Math.Min(200, Int(cmd, "stepMs", 20)));
+        Point start = Pos();
+        long tx = (long)start.X + dx;
+        long ty = (long)start.Y + dy;
+        double gainX = RelFirstGain;
+        double gainY = RelFirstGain;
+        double smallX = RelSmallGain;
+        double smallY = RelSmallGain;
+        int sends = 0;
+        string reason = "max_sends";
+        List<object> path = new List<object>();
+        Point p = start;
+        for (int i = 0; i < maxSends; i++)
+        {
+            int ex = (int)Math.Max(int.MinValue, Math.Min(int.MaxValue, tx - p.X));
+            int ey = (int)Math.Max(int.MinValue, Math.Min(int.MaxValue, ty - p.Y));
+            if (Distance(ex, ey) <= tolerance)
+            {
+                reason = "converged";
+                break;
+            }
+            if (ClientGone())
+            {
+                reason = "aborted";
+                break;
+            }
+            int sx, sy;
+            if (Math.Abs(ex) >= RelBigPx || Math.Abs(ey) >= RelBigPx)
+            {
+                sx = StepSize(ex / gainX * RelSafety, ex, RelClampPx);
+                sy = StepSize(ey / gainY * RelSafety, ey, RelClampPx);
+            }
+            else
+            {
+                sx = StepSize(ex / smallX, ex, RelClampPx);
+                sy = StepSize(ey / smallY, ey, RelClampPx);
+            }
+            Point before = p;
+            Input[] input = new Input[1];
+            input[0].Type = 0;
+            input[0].Union.Mouse.X = sx;
+            input[0].Union.Mouse.Y = sy;
+            input[0].Union.Mouse.Flags = MouseMoveRelative;
+            uint accepted = SendInput(1, input, Marshal.SizeOf(typeof(Input)));
+            sends++;
+            Dictionary<string, object> hop = new Dictionary<string, object>();
+            hop["sentX"] = sx;
+            hop["sentY"] = sy;
+            if (accepted != 1)
+            {
+                hop["error"] = Marshal.GetLastWin32Error();
+                reason = "no_progress";
+                break;
+            }
+            if (stepMs > 0)
+            {
+                Thread.Sleep(stepMs);
+            }
+            p = Pos();
+            hop["x"] = p.X;
+            hop["y"] = p.Y;
+            path.Add(hop);
+            int movedX = p.X - before.X;
+            int movedY = p.Y - before.Y;
+            if (Math.Abs(sx) >= RelBigPx && movedX != 0) gainX = Math.Max(gainX, Math.Min(4.0, (double)movedX / sx));
+            if (Math.Abs(sy) >= RelBigPx && movedY != 0) gainY = Math.Max(gainY, Math.Min(4.0, (double)movedY / sy));
+            if (p.X == before.X && p.Y == before.Y)
+            {
+                reason = "no_progress";
+                break;
+            }
+            // Smaller sends have their own gain; learn it only from a send that moved.
+            if (Math.Abs(sx) < RelBigPx && movedX != 0) smallX = Math.Max(smallX, Math.Min(3.0, (double)movedX / sx));
+            if (Math.Abs(sy) < RelBigPx && movedY != 0) smallY = Math.Max(smallY, Math.Min(3.0, (double)movedY / sy));
+        }
+        Point end = Pos();
+        Dictionary<string, object> startAt = new Dictionary<string, object>();
+        startAt["x"] = start.X;
+        startAt["y"] = start.Y;
+        Dictionary<string, object> endAt = new Dictionary<string, object>();
+        endAt["x"] = end.X;
+        endAt["y"] = end.Y;
+        Dictionary<string, object> residual = new Dictionary<string, object>();
+        residual["dx"] = tx - end.X;
+        residual["dy"] = ty - end.Y;
+        double errorPx = Distance((int)Math.Max(int.MinValue, Math.Min(int.MaxValue, tx - end.X)), (int)Math.Max(int.MinValue, Math.Min(int.MaxValue, ty - end.Y)));
+        Dictionary<string, object> target = new Dictionary<string, object>();
+        target["x"] = tx;
+        target["y"] = ty;
+        Dictionary<string, object> result = new Dictionary<string, object>();
+        result["start"] = startAt;
+        result["end"] = endAt;
+        result["target"] = target;
+        result["residual"] = residual;
+        result["errorPx"] = Math.Round(errorPx, 3);
+        // The flag is computed from the final readback, not from where the loop stopped.
+        result["converged"] = errorPx <= tolerance;
+        result["sends"] = sends;
+        result["stopReason"] = reason;
+        result["path"] = path;
+        result["sessionId"] = Process.GetCurrentProcess().SessionId;
+        result["pid"] = Process.GetCurrentProcess().Id;
+        return result;
+    }
+
+    private static List<object> Windows()
+    {
+        List<object> list = new List<object>();
+        EnumWindows(delegate(IntPtr hwnd, IntPtr param)
+        {
+            if (!IsWindowVisible(hwnd) || list.Count >= 40)
+            {
+                return true;
+            }
+            Rect rect;
+            if (!GetWindowRect(hwnd, out rect))
+            {
+                return true;
+            }
+            int w = rect.Right - rect.Left;
+            int h = rect.Bottom - rect.Top;
+            if (w < 40 || h < 40)
+            {
+                return true;
+            }
+            StringBuilder title = new StringBuilder(512);
+            GetWindowText(hwnd, title, title.Capacity);
+            StringBuilder cls = new StringBuilder(256);
+            GetClassName(hwnd, cls, cls.Capacity);
+            if (title.Length == 0 && cls.ToString() == "Progman")
+            {
+                return true;
+            }
+            uint pid;
+            GetWindowThreadProcessId(hwnd, out pid);
+            string process = "";
+            try
+            {
+                process = Process.GetProcessById((int)pid).ProcessName;
+            }
+            catch (ArgumentException)
+            {
+            }
+            Dictionary<string, object> item = new Dictionary<string, object>();
+            item["hwnd"] = hwnd.ToInt64();
+            item["title"] = title.ToString();
+            item["class"] = cls.ToString();
+            item["pid"] = pid;
+            item["process"] = process;
+            item["x"] = rect.Left;
+            item["y"] = rect.Top;
+            item["w"] = w;
+            item["h"] = h;
+            list.Add(item);
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
+
+    private static Dictionary<string, object> RectOf(IntPtr hwnd)
+    {
+        Rect rect;
+        if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out rect))
+        {
+            throw new InvalidOperationException("window not found");
+        }
+        Dictionary<string, object> item = new Dictionary<string, object>();
+        item["hwnd"] = hwnd.ToInt64();
+        item["x"] = rect.Left;
+        item["y"] = rect.Top;
+        item["w"] = rect.Right - rect.Left;
+        item["h"] = rect.Bottom - rect.Top;
+        return item;
+    }
+
+    private static Dictionary<string, object> Tree(Dictionary<string, object> cmd)
+    {
+        IntPtr hwnd = Hwnd(cmd);
+        if (hwnd == IntPtr.Zero)
+        {
+            hwnd = GetForegroundWindow();
+        }
+        AutomationElement root = AutomationElement.FromHandle(hwnd);
+        int depth = Int(cmd, "depth", 3);
+        if (depth < 1)
+        {
+            depth = 1;
+        }
+        if (depth > 6)
+        {
+            depth = 6;
+        }
+        nodes = 0;
+        Dictionary<string, object> tree = Walk(root, depth);
+        tree["hwnd"] = hwnd.ToInt64();
+        tree["truncated"] = nodes >= MaxNodes;
+        return tree;
+    }
+
+    private static Dictionary<string, object> Walk(AutomationElement element, int depth)
+    {
+        nodes++;
+        Dictionary<string, object> node = new Dictionary<string, object>();
+        node["name"] = Safe(delegate { return element.Current.Name; });
+        node["type"] = Safe(delegate { return element.Current.ControlType.ProgrammaticName; });
+        node["id"] = Safe(delegate { return element.Current.AutomationId; });
+        node["class"] = Safe(delegate { return element.Current.ClassName; });
+        try
+        {
+            System.Windows.Rect bounds = element.Current.BoundingRectangle;
+            node["x"] = (int)bounds.X;
+            node["y"] = (int)bounds.Y;
+            node["w"] = (int)bounds.Width;
+            node["h"] = (int)bounds.Height;
+        }
+        catch (ElementNotAvailableException)
+        {
+        }
+        List<object> children = new List<object>();
+        if (depth > 0 && nodes < MaxNodes)
+        {
+            AutomationElementCollection found = null;
+            try
+            {
+                found = element.FindAll(TreeScope.Children, Condition.TrueCondition);
+            }
+            catch (ElementNotAvailableException)
+            {
+            }
+            if (found != null)
+            {
+                foreach (AutomationElement child in found)
+                {
+                    if (nodes >= MaxNodes)
+                    {
+                        break;
+                    }
+                    children.Add(Walk(child, depth - 1));
+                }
+            }
+        }
+        node["children"] = children;
+        return node;
+    }
+
+    // ---- shared UIA element dict --------------------------------------------------
+    // One element dict shape for element_at and find. Every property read goes
+    // through Property so a dying provider cannot throw out of the caller:
+    // unreadable fields fall back, and an element whose ControlType cannot even
+    // be read counts as dead - the caller answers found:false instead of failing.
+
+    private static T Property<T>(Func<T> read, T fallback)
+    {
+        try
+        {
+            return read();
+        }
+        catch (ElementNotAvailableException)
+        {
+            return fallback;
+        }
+        catch (COMException)
+        {
+            return fallback;
+        }
+        catch (InvalidOperationException)
+        {
+            return fallback;
+        }
+    }
+
+    private static void PutTruncated(Dictionary<string, object> item, string key, string value)
+    {
+        if (value == null)
+        {
+            value = "";
+        }
+        if (value.Length > MaxFieldChars)
+        {
+            item[key] = value.Substring(0, MaxFieldChars);
+            item[key + "Truncated"] = true;
+            return;
+        }
+        item[key] = value;
+    }
+
+    // BoundingRectangle arrives as doubles; real screen coordinates always fit
+    // an int, but a broken provider may hand back anything, so clamp instead of
+    // silently wrapping around.
+    private static int ClipToInt(double value)
+    {
+        if (double.IsNaN(value) || value <= int.MinValue)
+        {
+            return int.MinValue;
+        }
+        if (value >= int.MaxValue)
+        {
+            return int.MaxValue;
+        }
+        return (int)value;
+    }
+
+    private static Dictionary<string, object> ElementDict(AutomationElement element)
+    {
+        ControlType type = Property(delegate { return element.Current.ControlType; }, null);
+        if (type == null)
+        {
+            return null;
+        }
+        Dictionary<string, object> item = new Dictionary<string, object>();
+        // ProgrammaticName is the exact vocabulary cua_tree prints (Walk's "type").
+        PutTruncated(item, "controlType", Property(delegate { return type.ProgrammaticName; }, null));
+        PutTruncated(item, "name", Property(delegate { return element.Current.Name; }, null));
+        PutTruncated(item, "automationId", Property(delegate { return element.Current.AutomationId; }, null));
+        PutTruncated(item, "class", Property(delegate { return element.Current.ClassName; }, null));
+        try
+        {
+            System.Windows.Rect bounds = element.Current.BoundingRectangle;
+            item["x"] = ClipToInt(bounds.X);
+            item["y"] = ClipToInt(bounds.Y);
+            item["w"] = ClipToInt(bounds.Width);
+            item["h"] = ClipToInt(bounds.Height);
+        }
+        catch (ElementNotAvailableException)
+        {
+        }
+        item["enabled"] = Property(delegate { return element.Current.IsEnabled; }, false);
+        item["offscreen"] = Property(delegate { return element.Current.IsOffscreen; }, false);
+        item["focused"] = Property(delegate { return element.Current.HasKeyboardFocus; }, false);
+        return item;
+    }
+
+    // The UIA root element is the desktop itself: a point on empty wallpaper can
+    // resolve to it and then counts as not found, because the hwnd/title/class of
+    // the owning top-level window in the reply is the whole answer.
+    private static bool IsRootElement(AutomationElement element)
+    {
+        try
+        {
+            return element.Equals(AutomationElement.RootElement);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    // A point on empty wallpaper resolves to one of the shell's own surfaces:
+    // the program manager window itself, its host view, or the desktop icon
+    // list view that spans the whole virtual screen. That is "no element" -
+    // the top-level hwnd/title/class in the reply is the whole answer. A point
+    // ON a desktop icon resolves to the icon item inside that list and still
+    // counts as found.
+    private static bool IsShellSurfaceElement(AutomationElement element, string cls)
+    {
+        if (cls != "Progman" && cls != "WorkerW")
+        {
+            return false;
+        }
+        string elementClass = Property(delegate { return element.Current.ClassName; }, null);
+        return elementClass == "Progman" || elementClass == "WorkerW" || elementClass == "SHELLDLL_DefView" || elementClass == "SysListView32";
+    }
+
+    // Capture cores, shared by shot/screenshot and hash. Each returns a fresh
+    // 24bpp bitmap the caller owns (and must dispose) plus the source rectangle.
+    private static Bitmap CaptureWindow(IntPtr hwnd, out Rectangle rect)
+    {
+        Rect native;
+        if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out native))
+        {
+            throw new InvalidOperationException("window not found");
+        }
+        int w = native.Right - native.Left;
+        int h = native.Bottom - native.Top;
+        if (w < 1 || h < 1)
+        {
+            throw new InvalidOperationException("window has no size");
+        }
+        rect = new Rectangle(native.Left, native.Top, w, h);
+        // Native pixels only: the process is DPI aware, so GetWindowRect is already physical size.
+        // Nothing is written to disk; the PNG travels as base64 inside the reply.
+        Bitmap bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb);
+        try
+        {
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                IntPtr dc = g.GetHdc();
+                bool printed = false;
+                try
+                {
+                    // PW_RENDERFULLCONTENT (2) first, plain client+nonclient paint as the fallback.
+                    printed = PrintWindow(hwnd, dc, 2) || PrintWindow(hwnd, dc, 0);
+                }
+                finally
+                {
+                    g.ReleaseHdc(dc);
+                }
+                if (!printed)
+                {
+                    throw new InvalidOperationException("PrintWindow failed for window " + hwnd.ToInt64());
+                }
+            }
+            return bmp;
+        }
+        catch (Exception)
+        {
+            bmp.Dispose();
+            throw;
+        }
+    }
+
+    private static Bitmap CaptureDesktop(out Rectangle rect)
+    {
+        int x = GetSystemMetrics(76);
+        int y = GetSystemMetrics(77);
+        int w = GetSystemMetrics(78);
+        int h = GetSystemMetrics(79);
+        if (w < 1 || h < 1)
+        {
+            throw new InvalidOperationException("desktop has no size");
+        }
+        rect = new Rectangle(x, y, w, h);
+        Bitmap bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb);
+        try
+        {
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                // CopyFromScreen reads this session's own input desktop, so it can only ever show the child session.
+                g.CopyFromScreen(x, y, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
+            }
+            return bmp;
+        }
+        catch (Exception)
+        {
+            bmp.Dispose();
+            throw;
+        }
+    }
+
+    private static Dictionary<string, object> Shot(IntPtr hwnd)
+    {
+        Rectangle rect;
+        using (Bitmap bmp = CaptureWindow(hwnd, out rect))
+        {
+            StringBuilder title = new StringBuilder(512);
+            GetWindowText(hwnd, title, title.Capacity);
+            StringBuilder cls = new StringBuilder(256);
+            GetClassName(hwnd, cls, cls.Capacity);
+            uint pid;
+            GetWindowThreadProcessId(hwnd, out pid);
+            Dictionary<string, object> result = ImageResult(bmp);
+            result["scope"] = "window";
+            result["hwnd"] = hwnd.ToInt64();
+            result["title"] = title.ToString();
+            result["class"] = cls.ToString();
+            result["pid"] = pid;
+            result["windowX"] = rect.Left;
+            result["windowY"] = rect.Top;
+            result["windowW"] = rect.Width;
+            result["windowH"] = rect.Height;
+            return result;
+        }
+    }
+
+    private static Dictionary<string, object> Screenshot()
+    {
+        Rectangle rect;
+        using (Bitmap bmp = CaptureDesktop(out rect))
+        {
+            Dictionary<string, object> result = ImageResult(bmp);
+            result["scope"] = "desktop";
+            result["desktopWidth"] = rect.Width;
+            result["desktopHeight"] = rect.Height;
+            result["x"] = rect.X;
+            result["y"] = rect.Y;
+            return result;
+        }
+    }
+
+    private static Dictionary<string, object> Cursor()
+    {
+        Point point = new Point();
+        if (!GetCursorPos(out point))
+        {
+            throw new InvalidOperationException("GetCursorPos failed");
+        }
+        CursorInfo info = new CursorInfo();
+        info.Size = Marshal.SizeOf(typeof(CursorInfo));
+        if (!GetCursorInfo(ref info))
+        {
+            throw new InvalidOperationException("GetCursorInfo failed");
+        }
+        // The focus identity of THIS session, read-only: the foreground window
+        // with its process and thread, and the control that really has
+        // keyboard focus (GetGUIThreadInfo.hwndFocus of that thread) with its
+        // class and control id. The host captures all of it when a human
+        // action starts and stops the action when any part changes, so a
+        // move from edit box A to edit box B inside one window is seen.
+        // focusResolved is true only when a focused control distinct from
+        // the top-level window exists; the host refuses to act without it.
+        IntPtr foreground = GetForegroundWindow();
+        uint foregroundPid = 0;
+        uint foregroundThread = 0;
+        bool foregroundKnown = foreground != IntPtr.Zero;
+        if (foregroundKnown)
+        {
+            foregroundThread = GetWindowThreadProcessId(foreground, out foregroundPid);
+            if (foregroundThread == 0)
+            {
+                throw new InvalidOperationException("GetWindowThreadProcessId failed for the foreground window");
+            }
+        }
+        IntPtr focus = IntPtr.Zero;
+        string focusClass = "";
+        int focusCtrlId = 0;
+        bool guiRead = foregroundKnown;
+        if (guiRead)
+        {
+            GuiThreadInfo gui = new GuiThreadInfo();
+            gui.Size = Marshal.SizeOf(typeof(GuiThreadInfo));
+            guiRead = GetGUIThreadInfo(foregroundThread, ref gui);
+            if (guiRead)
+            {
+                focus = gui.Focus;
+                if (focus != IntPtr.Zero)
+                {
+                    StringBuilder cls = new StringBuilder(256);
+                    GetClassName(focus, cls, cls.Capacity);
+                    focusClass = cls.ToString();
+                    focusCtrlId = GetDlgCtrlID(focus);
+                }
+            }
+        }
+        Dictionary<string, object> item = new Dictionary<string, object>();
+        item["x"] = point.X;
+        item["y"] = point.Y;
+        item["visible"] = (info.Flags & 1) != 0;
+        item["sessionId"] = Process.GetCurrentProcess().SessionId;
+        item["pid"] = Process.GetCurrentProcess().Id;
+        item["foregroundHwnd"] = foreground.ToInt64();
+        item["foregroundPid"] = foregroundPid;
+        item["foregroundThread"] = foregroundThread;
+        item["foregroundKnown"] = foregroundKnown;
+        item["focusHwnd"] = focus.ToInt64();
+        item["focusClass"] = focusClass;
+        item["focusCtrlId"] = focusCtrlId;
+        item["focusResolved"] = guiRead && focus != IntPtr.Zero && focus != foreground;
+        return item;
+    }
+
+    // ---- element_at ---------------------------------------------------------------
+    // What sits under one screen point: the UIA element, plus the top-level
+    // window that owns the pixel. The point lives in the virtual-screen space
+    // Screenshot uses - SM_XVIRTUALSCREEN.. can start negative with a monitor
+    // left of the primary, so origin 0,0 is never assumed. A point outside it is
+    // invalid_point, never uia_error.
+    private static string ElementAt(Dictionary<string, object> cmd)
+    {
+        object xValue;
+        object yValue;
+        if (!cmd.TryGetValue("x", out xValue) || xValue == null || !cmd.TryGetValue("y", out yValue) || yValue == null)
+        {
+            return Fail("invalid_point", "x and y are required");
+        }
+        int x;
+        int y;
+        try
+        {
+            x = Convert.ToInt32(xValue);
+            y = Convert.ToInt32(yValue);
+        }
+        catch (Exception)
+        {
+            return Fail("invalid_point", "x and y must be integers");
+        }
+        int virtualX = GetSystemMetrics(76);
+        int virtualY = GetSystemMetrics(77);
+        int virtualW = GetSystemMetrics(78);
+        int virtualH = GetSystemMetrics(79);
+        if (x < virtualX || x >= virtualX + virtualW || y < virtualY || y >= virtualY + virtualH)
+        {
+            return Fail("invalid_point", "point " + x + "," + y + " outside virtual screen " + virtualX + "," + virtualY + " " + virtualW + "x" + virtualH);
+        }
+        NativePoint native;
+        native.X = x;
+        native.Y = y;
+        IntPtr hwnd = WindowFromPoint(native);
+        if (hwnd != IntPtr.Zero)
+        {
+            hwnd = GetAncestor(hwnd, GaRoot);
+        }
+        string title = "";
+        string cls = "";
+        if (hwnd != IntPtr.Zero)
+        {
+            StringBuilder windowTitle = new StringBuilder(512);
+            GetWindowText(hwnd, windowTitle, windowTitle.Capacity);
+            title = windowTitle.ToString();
+            StringBuilder windowClass = new StringBuilder(256);
+            GetClassName(hwnd, windowClass, windowClass.Capacity);
+            cls = windowClass.ToString();
+        }
+        Dictionary<string, object> result = new Dictionary<string, object>();
+        result["found"] = false;
+        result["x"] = x;
+        result["y"] = y;
+        result["desktopWidth"] = virtualW;
+        result["desktopHeight"] = virtualH;
+        result["hwnd"] = hwnd.ToInt64();
+        result["title"] = title;
+        result["class"] = cls;
+        AutomationElement element = null;
+        try
+        {
+            element = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+        }
+        catch (Exception)
+        {
+            // A provider that cannot resolve the point is a quirk, not a
+            // failure: the window part of the answer stands on its own.
+            element = null;
+        }
+        if (element != null && !IsRootElement(element) && !IsShellSurfaceElement(element, cls))
+        {
+            Dictionary<string, object> item = ElementDict(element);
+            if (item != null)
+            {
+                result["found"] = true;
+                result["element"] = item;
+            }
+        }
+        return Ok(result);
+    }
+
+    // ---- find / hash ----------------------------------------------------------------
+    // find locates one element (or one top-level window), hash fingerprints the
+    // raw pixels of a window or the whole virtual screen. Both are read-only and
+    // both resolve the same scope: an explicit hwnd (>0) wins, then a window by
+    // title substring, else the desktop. A window that has disappeared answers
+    // ok:true {"found":false,"reason":"scope_window_gone"} - never uia_error.
+
+    private static string FindCmd(Dictionary<string, object> cmd)
+    {
+        string windowTitle = Str(cmd, "windowTitle");
+        if (windowTitle.Length > 0)
+        {
+            return FindWindowResult(windowTitle);
+        }
+        IntPtr scope;
+        bool gone;
+        string scopeError = FindScope(cmd, out scope, out gone);
+        if (scopeError != null)
+        {
+            return Fail("invalid_arguments", scopeError);
+        }
+        if (gone)
+        {
+            return Ok(GoneResult());
+        }
+        AutomationElement root = scope == IntPtr.Zero ? AutomationElement.RootElement : AutomationElement.FromHandle(scope);
+        string text = Str(cmd, "text");
+        string automationId = Str(cmd, "automationId");
+        string name = Str(cmd, "name");
+        string controlTypeName = Str(cmd, "controlType");
+        ControlType controlType = null;
+        if (controlTypeName.Length > 0)
+        {
+            controlType = LookupControlType(controlTypeName);
+            if (controlType == null)
+            {
+                return Fail("invalid_arguments", "unknown controlType: " + controlTypeName);
+            }
+        }
+        if (text.Length == 0 && automationId.Length == 0 && name.Length == 0 && controlTypeName.Length == 0)
+        {
+            return Fail("invalid_arguments", "no search field given: need windowTitle, text, automationId, name or controlType");
+        }
+        // Managed UIA has no element-level TextProperty, so "text" and "name"
+        // both match the Name string (an element's visible text IS its Name);
+        // giving both means the Name must contain both needles. And there is no
+        // PropertyConditionFlags.Contains: its IgnoreCase proved to be an exact
+        // case-fold on this build, so the substring match is done by a bounded
+        // manual walk (same node ceiling as Tree) and controlType by numeric id.
+        int visited = 0;
+        AutomationElement hit = FindMatch(root, text, automationId, name, controlType, ref visited);
+        Dictionary<string, object> result = new Dictionary<string, object>();
+        Dictionary<string, object> element = hit == null ? null : ElementDict(hit);
+        if (element == null)
+        {
+            result["found"] = false;
+            return Ok(result);
+        }
+        result["found"] = true;
+        result["element"] = element;
+        return Ok(result);
+    }
+
+    // Depth-first over the scope subtree, capped at MaxNodes like Tree/Walk so a
+    // huge document cannot run away. Returns the first element matching every
+    // requested field, or null when the walk found nothing (or the provider
+    // died mid-walk, which counts as a miss, not a failure).
+    private static AutomationElement FindMatch(AutomationElement element, string text, string automationId, string name, ControlType controlType, ref int visited)
+    {
+        if (visited >= MaxNodes)
+        {
+            return null;
+        }
+        visited++;
+        if (MatchesSearch(element, text, automationId, name, controlType))
+        {
+            return element;
+        }
+        AutomationElementCollection children = null;
+        try
+        {
+            children = element.FindAll(TreeScope.Children, Condition.TrueCondition);
+        }
+        catch (ElementNotAvailableException)
+        {
+        }
+        if (children == null)
+        {
+            return null;
+        }
+        foreach (AutomationElement child in children)
+        {
+            AutomationElement hit = FindMatch(child, text, automationId, name, controlType, ref visited);
+            if (hit != null)
+            {
+                return hit;
+            }
+        }
+        return null;
+    }
+
+    private static bool MatchesSearch(AutomationElement element, string text, string automationId, string name, ControlType controlType)
+    {
+        if (controlType != null)
+        {
+            // Exact: ControlType is not a string, and its instances are canon
+            // singletons, so the numeric id decides.
+            ControlType actual = Property(delegate { return element.Current.ControlType; }, null);
+            if (actual == null || actual.Id != controlType.Id)
+            {
+                return false;
+            }
+        }
+        if (text.Length > 0 && !ContainsFold(Property(delegate { return element.Current.Name; }, null), text))
+        {
+            return false;
+        }
+        if (name.Length > 0 && !ContainsFold(Property(delegate { return element.Current.Name; }, null), name))
+        {
+            return false;
+        }
+        if (automationId.Length > 0 && !ContainsFold(Property(delegate { return element.Current.AutomationId; }, null), automationId))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    private static bool ContainsFold(string value, string needle)
+    {
+        return value != null && value.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    // find shape {windowTitle}: the top-level window itself is the answer, no UIA walk.
+    private static string FindWindowResult(string windowTitle)
+    {
+        IntPtr hwnd;
+        if (!TryFindByTitle(windowTitle, out hwnd))
+        {
+            return Ok(GoneResult());
+        }
+        Rect rect;
+        if (!GetWindowRect(hwnd, out rect))
+        {
+            // Won the title enumeration, lost the window right after: it is gone.
+            return Ok(GoneResult());
+        }
+        StringBuilder title = new StringBuilder(512);
+        GetWindowText(hwnd, title, title.Capacity);
+        StringBuilder cls = new StringBuilder(256);
+        GetClassName(hwnd, cls, cls.Capacity);
+        Dictionary<string, object> window = new Dictionary<string, object>();
+        window["hwnd"] = hwnd.ToInt64();
+        window["x"] = rect.Left;
+        window["y"] = rect.Top;
+        window["w"] = rect.Right - rect.Left;
+        window["h"] = rect.Bottom - rect.Top;
+        window["title"] = title.ToString();
+        window["class"] = cls.ToString();
+        Dictionary<string, object> result = new Dictionary<string, object>();
+        result["found"] = true;
+        result["window"] = window;
+        return Ok(result);
+    }
+
+    // Scope for find and hash: hwnd (>0) wins over title; neither means the
+    // desktop / root element. Returns a Fail message when the hwnd field is
+    // malformed, else null; gone is set when the scope window (given by hwnd
+    // or found by title) is no longer there.
+    private static string FindScope(Dictionary<string, object> cmd, out IntPtr hwnd, out bool gone)
+    {
+        hwnd = IntPtr.Zero;
+        gone = false;
+        object value;
+        if (cmd.TryGetValue("hwnd", out value) && value != null)
+        {
+            long raw;
+            if (!long.TryParse(Convert.ToString(value), NumberStyles.Integer, CultureInfo.InvariantCulture, out raw) || raw <= 0)
+            {
+                return "hwnd must be a positive integer";
+            }
+            hwnd = new IntPtr(raw);
+            // Plan D11: a scope window that is already gone must read as
+            // scope_window_gone, not surface later as a fatal uia_error
+            // (FromHandle / PrintWindow would throw on a dead hwnd).
+            if (!IsWindow(hwnd))
+            {
+                hwnd = IntPtr.Zero;
+                gone = true;
+            }
+            return null;
+        }
+        string title = Str(cmd, "title");
+        if (title.Length == 0)
+        {
+            return null;
+        }
+        if (!TryFindByTitle(title, out hwnd))
+        {
+            hwnd = IntPtr.Zero;
+            gone = true;
+        }
+        return null;
+    }
+
+    private static Dictionary<string, object> GoneResult()
+    {
+        Dictionary<string, object> result = new Dictionary<string, object>();
+        result["found"] = false;
+        result["reason"] = "scope_window_gone";
+        return result;
+    }
+
+    // Accepts "Button", "ControlType_Button" and "ControlType.Button" alike;
+    // anything else is unknown and the caller refuses the command.
+    private static ControlType LookupControlType(string value)
+    {
+        string name = value.Trim();
+        if (name.StartsWith("ControlType_", StringComparison.Ordinal))
+        {
+            name = name.Substring("ControlType_".Length);
+        }
+        if (name.StartsWith("ControlType.", StringComparison.Ordinal))
+        {
+            name = name.Substring("ControlType.".Length);
+        }
+        ControlType type;
+        if (ControlTypes.TryGetValue(name, out type))
+        {
+            return type;
+        }
+        return null;
+    }
+
+    private static Dictionary<string, ControlType> BuildControlTypes()
+    {
+        ControlType[] all = new ControlType[]
+        {
+            ControlType.Button, ControlType.Calendar, ControlType.CheckBox, ControlType.ComboBox,
+            ControlType.Custom, ControlType.DataGrid, ControlType.DataItem, ControlType.Document,
+            ControlType.Edit, ControlType.Group, ControlType.Header, ControlType.HeaderItem,
+            ControlType.Hyperlink, ControlType.Image, ControlType.List, ControlType.ListItem,
+            ControlType.Menu, ControlType.MenuBar, ControlType.MenuItem, ControlType.Pane,
+            ControlType.ProgressBar, ControlType.RadioButton, ControlType.ScrollBar, ControlType.Separator,
+            ControlType.Slider, ControlType.Spinner, ControlType.SplitButton, ControlType.StatusBar,
+            ControlType.Tab, ControlType.TabItem, ControlType.Table, ControlType.Text,
+            ControlType.Thumb, ControlType.TitleBar, ControlType.ToolBar, ControlType.ToolTip,
+            ControlType.Tree, ControlType.TreeItem, ControlType.Window
+        };
+        Dictionary<string, ControlType> map = new Dictionary<string, ControlType>(StringComparer.Ordinal);
+        foreach (ControlType type in all)
+        {
+            string name = type.ProgrammaticName;
+            if (name.StartsWith("ControlType.", StringComparison.Ordinal))
+            {
+                name = name.Substring("ControlType.".Length);
+            }
+            else if (name.StartsWith("ControlType_", StringComparison.Ordinal))
+            {
+                name = name.Substring("ControlType_".Length);
+            }
+            map[name] = type;
+        }
+        return map;
+    }
+
+    private static string HashCmd(Dictionary<string, object> cmd)
+    {
+        IntPtr hwnd;
+        bool gone;
+        string scopeError = FindScope(cmd, out hwnd, out gone);
+        if (scopeError != null)
+        {
+            return Fail("invalid_arguments", scopeError);
+        }
+        if (gone)
+        {
+            return Ok(GoneResult());
+        }
+        bool desktop = hwnd == IntPtr.Zero;
+        Rectangle rect;
+        Bitmap bmp;
+        if (desktop)
+        {
+            bmp = CaptureDesktop(out rect);
+        }
+        else
+        {
+            bmp = CaptureWindow(hwnd, out rect);
+        }
+        string hash;
+        try
+        {
+            hash = HashPixels(bmp);
+        }
+        finally
+        {
+            bmp.Dispose();
+        }
+        Dictionary<string, object> result = new Dictionary<string, object>();
+        result["hash"] = hash;
+        result["w"] = rect.Width;
+        result["h"] = rect.Height;
+        result["scope"] = desktop ? "desktop" : "window";
+        result["x"] = rect.X;
+        result["y"] = rect.Y;
+        if (desktop)
+        {
+            result["desktopWidth"] = rect.Width;
+            result["desktopHeight"] = rect.Height;
+        }
+        else
+        {
+            result["hwnd"] = hwnd.ToInt64();
+        }
+        return Ok(result);
+    }
+
+    // SHA256 over the raw 24bpp pixel rows - by construction, never via PNG
+    // encoding, so identical pixels hash identically no matter what an encoder
+    // would do. The bitmap data is unlocked again on every path.
+    private static string HashPixels(Bitmap bmp)
+    {
+        BitmapData data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+        try
+        {
+            if (data.Stride < 1)
+            {
+                throw new InvalidOperationException("unexpected negative stride " + data.Stride);
+            }
+            long total = (long)data.Stride * bmp.Height;
+            if (total > int.MaxValue)
+            {
+                throw new InvalidOperationException("capture too large to hash (" + total + " bytes)");
+            }
+            byte[] pixels = new byte[total];
+            Marshal.Copy(data.Scan0, pixels, 0, (int)total);
+            using (SHA256 sha = SHA256.Create())
+            {
+                return BitConverter.ToString(sha.ComputeHash(pixels)).Replace("-", "").ToLowerInvariant();
+            }
+        }
+        finally
+        {
+            bmp.UnlockBits(data);
+        }
+    }
+
+    private static Dictionary<string, object> ImageResult(Bitmap bmp)
+    {
+        byte[] png;
+        using (MemoryStream stream = new MemoryStream())
+        {
+            bmp.Save(stream, ImageFormat.Png);
+            png = stream.ToArray();
+        }
+        if ((png.Length + 2) / 3 * 4 > MaxBase64)
+        {
+            throw new InvalidOperationException("capture too large to return (" + png.Length + " byte png)");
+        }
+        Dictionary<string, object> result = new Dictionary<string, object>();
+        result["data"] = Convert.ToBase64String(png);
+        result["mimeType"] = "image/png";
+        result["width"] = bmp.Width;
+        result["height"] = bmp.Height;
+        return result;
+    }
+
+    // Returns null when this process is the helper inside a real WTS child session, else the reason it is not.
+    // Never trusts the caller's say-so alone: the active console session is rejected even when expectedSession matches it,
+    // and an UNKNOWN console session id fails closed as well (session-identity.cs holds the rule).
+    private static string ChildSessionGuard(Dictionary<string, object> cmd)
+    {
+        int own = Process.GetCurrentProcess().SessionId;
+        uint console = WTSGetActiveConsoleSessionId();
+        string expected = Str(cmd, "expectedSession");
+        bool expectedGiven = expected.Length > 0;
+        uint want = 0;
+        if (expectedGiven && !uint.TryParse(expected.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out want))
+        {
+            return "expectedSession is not a session id: " + expected;
+        }
+        string problem = SessionIdentity.Problem(own, console, console != SessionIdentity.None, expectedGiven, want);
+        return problem == null ? null : "helper " + problem;
+    }
+
+    private static void EnableDpiAwareness()
+    {
+        // Must run before any window call so sizes are physical pixels, not DPI-virtualised ones.
+        try
+        {
+            if (SetProcessDpiAwarenessContext(new IntPtr(-4)))
+            {
+                return;
+            }
+        }
+        catch (EntryPointNotFoundException)
+        {
+        }
+        try
+        {
+            if (SetProcessDpiAwareness(2) >= 0)
+            {
+                return;
+            }
+        }
+        catch (EntryPointNotFoundException)
+        {
+        }
+        try
+        {
+            SetProcessDPIAware();
+        }
+        catch (EntryPointNotFoundException)
+        {
+        }
+    }
+
+    private static IntPtr Hwnd(Dictionary<string, object> cmd)
+    {
+        object value;
+        if (cmd.TryGetValue("hwnd", out value) && value != null)
+        {
+            long raw = Convert.ToInt64(value);
+            if (raw != 0)
+            {
+                return new IntPtr(raw);
+            }
+        }
+        string title = Str(cmd, "title");
+        if (title.Length == 0)
+        {
+            return IntPtr.Zero;
+        }
+        IntPtr found;
+        TryFindByTitle(title, out found);
+        return found;
+    }
+
+    // First top-level window whose title contains the needle, case-insensitively.
+    // No visibility or size filter; the same first-match enumeration order Hwnd
+    // has always used.
+    private static bool TryFindByTitle(string title, out IntPtr hwnd)
+    {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr window, IntPtr param)
+        {
+            StringBuilder text = new StringBuilder(512);
+            GetWindowText(window, text, text.Capacity);
+            if (text.ToString().IndexOf(title, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                found = window;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        hwnd = found;
+        return found != IntPtr.Zero;
+    }
+
+    private static string Safe(Func<string> read)
+    {
+        try
+        {
+            string value = read();
+            return value == null ? "" : value;
+        }
+        catch (ElementNotAvailableException)
+        {
+            return "";
+        }
+    }
+
+    private static string Str(Dictionary<string, object> cmd, string key)
+    {
+        object value;
+        if (!cmd.TryGetValue(key, out value) || value == null)
+        {
+            return "";
+        }
+        return Convert.ToString(value);
+    }
+
+    private static int Int(Dictionary<string, object> cmd, string key, int fallback)
+    {
+        object value;
+        if (!cmd.TryGetValue(key, out value) || value == null)
+        {
+            return fallback;
+        }
+        return Convert.ToInt32(value);
+    }
+
+    private static string Ok(object payload)
+    {
+        Dictionary<string, object> root = new Dictionary<string, object>();
+        root["ok"] = true;
+        root["result"] = payload;
+        return Json.Serialize(root);
+    }
+
+    private static string Fail(string code, string message)
+    {
+        Dictionary<string, object> root = new Dictionary<string, object>();
+        root["ok"] = false;
+        root["code"] = code;
+        root["message"] = message;
+        return Json.Serialize(root);
+    }
+}

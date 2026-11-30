@@ -1,0 +1,1789 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+using System.Drawing;
+using System.IO;
+using System.IO.Pipes;
+using System.Reflection;
+using System.Text;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+internal static class Program
+{
+    private static Mutex single;
+    private static EventWaitHandle showEvent;
+
+    [STAThread]
+    private static void Main()
+    {
+        bool created;
+        single = new Mutex(true, "omo-pip-host", out created);
+        if (!created)
+        {
+            try
+            {
+                EventWaitHandle.OpenExisting("omo-pip-show").Set();
+            }
+            catch (WaitHandleCannotBeOpenedException)
+            {
+            }
+            return;
+        }
+        showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "omo-pip-show");
+        Application.EnableVisualStyles();
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs args)
+        {
+            MessageBox.Show(args.Exception.Message, "omo pip");
+        };
+        PipForm form = new PipForm();
+        Thread watcher = new Thread(new ThreadStart(delegate
+        {
+            while (showEvent.WaitOne())
+            {
+                form.BeginInvoke(new Action(delegate
+                {
+                    form.Show();
+                    form.WindowState = FormWindowState.Normal;
+                    form.Activate();
+                }));
+            }
+        }));
+        watcher.IsBackground = true;
+        watcher.Start();
+        Application.Run(form);
+    }
+}
+
+[ComImport]
+[Guid("302D8188-0052-4807-806A-362B628F9AC5")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IMsRdpExtendedSettings
+{
+    void put_Property([MarshalAs(UnmanagedType.BStr)] string name, ref object value);
+    void get_Property([MarshalAs(UnmanagedType.BStr)] string name, out object value);
+}
+
+[ComImport]
+[Guid("4606850E-76A7-4E28-A47E-C7174F619351")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IMsRdpInputSink
+{
+    [PreserveSig]
+    int SendMouseButtonEvent(int buttonType, short buttonDown, uint x, uint y);
+
+    [PreserveSig]
+    int SendMouseMoveEvent(uint x, uint y);
+
+    [PreserveSig]
+    int SendMouseWheelEvent(ushort wheelRotation);
+
+    [PreserveSig]
+    int SendKeyboardEvent(int codeType, ushort keycode, short keyUp, short repeat, short extended);
+
+    [PreserveSig]
+    int SendSyncEvent(uint syncFlags);
+}
+
+internal sealed class RdpAx : AxHost
+{
+    public RdpAx() : base("{1DF7C823-B2D4-4B54-975A-F2AC5D7CF8B8}")
+    {
+    }
+
+    public object Ocx()
+    {
+        return GetOcx();
+    }
+}
+
+internal sealed partial class PipForm : Form, IHostCommandTarget
+{
+    // Keep hit testing outside of mstscax: its input and DirectX painter
+    // windows keep their native styles for the lifetime of the connection.
+    private sealed class InputShield : Form
+    {
+        internal InputShield()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.Black;
+            Opacity = 1.0 / 255.0; // alpha zero would pass mouse hits through
+        }
+        protected override bool ShowWithoutActivation { get { return true; } }
+        protected override CreateParams CreateParams
+        {
+            get { CreateParams p = base.CreateParams; p.ExStyle |= 0x08000080; return p; }
+        }
+    }
+    private readonly InputShield shield = new InputShield();
+    private readonly RdpAx rdp;
+    private readonly Label status;
+    private readonly TextBox password;
+    private readonly Button enableButton;
+    private readonly Button connectButton;
+    private readonly Button killButton;
+    private readonly Panel chrome;
+    private bool connected;
+    // Set by the shutdown command: the close that follows is a stop request
+    // from cua_down, not a user click on the title bar (which only hides).
+    private bool shuttingDown;
+    private readonly InputGate gate = new InputGate();
+    private bool armed { get { return gate.Armed; } }
+    private int desktopWidth = 1920;
+    private int desktopHeight = 1080;
+
+    public PipForm()
+    {
+        Text = "omo pip";
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        ShowInTaskbar = true;
+        BackColor = Color.FromArgb(12, 12, 14);
+        MinimumSize = new Size(280, 180);
+        Width = 480;
+        Height = 302;
+        Rectangle area = Screen.PrimaryScreen.WorkingArea;
+        Location = new Point(area.Right - Width - 16, area.Bottom - Height - 16);
+
+        enableButton = new Button();
+        password = new TextBox();
+        password.UseSystemPasswordChar = true;
+        connectButton = new Button();
+        connectButton.Click += OnConnect;
+
+        chrome = new Panel();
+        chrome.Dock = DockStyle.Top;
+        chrome.Height = 32;
+        chrome.BackColor = Color.FromArgb(20, 20, 22);
+        chrome.MouseDown += OnChromeDown;
+
+        status = new Label();
+        status.Dock = DockStyle.Fill;
+        status.ForeColor = Color.FromArgb(220, 220, 220);
+        status.TextAlign = ContentAlignment.MiddleLeft;
+        status.Padding = new Padding(10, 0, 0, 0);
+        status.Text = "omo  1920×1080";
+        status.MouseDown += OnChromeDown;
+
+        killButton = new Button();
+        killButton.AccessibleName = "Toggle agent control";
+        killButton.Text = "切断";
+        killButton.Dock = DockStyle.Right;
+        killButton.Width = 64;
+        killButton.FlatStyle = FlatStyle.Flat;
+        killButton.ForeColor = Color.White;
+        killButton.BackColor = Color.FromArgb(176, 48, 40);
+        killButton.FlatAppearance.BorderSize = 0;
+        killButton.Click += OnKill;
+
+        chrome.Controls.Add(status);
+        chrome.Controls.Add(CreateModeIndicator());
+        chrome.Controls.Add(killButton);
+
+        rdp = new RdpAx();
+        rdp.Dock = DockStyle.Fill;
+
+        Controls.Add(rdp);
+        Controls.Add(chrome);
+        shield.MouseDown += delegate(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            IntPtr hit = SendMessage(Handle, 0x84, IntPtr.Zero, IntPtr.Zero);
+            ReleaseCapture();
+            SendMessage(Handle, 0xA1, hit, IntPtr.Zero);
+        };
+        LocationChanged += delegate { ApplyShield(); };
+        VisibleChanged += delegate { ApplyShield(); };
+        rdp.SizeChanged += delegate { ApplyShield(); };
+        rdp.LocationChanged += delegate { ApplyShield(); };
+        gateLeaseMirror = gate.Lease;
+        Load += OnLoad;
+        FormClosing += OnFormClosing;
+    }
+
+    private void OnFormClosing(object sender, FormClosingEventArgs e)
+    {
+        if (shuttingDown)
+        {
+            return;
+        }
+        if (e.CloseReason == CloseReason.UserClosing)
+        {
+            e.Cancel = true;
+            Hide();
+            status.Text = "会话保持中  再次打开会回到这个桌面";
+        }
+    }
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            CreateParams cp = base.CreateParams;
+            cp.Style |= 0x00040000;
+            return cp;
+        }
+    }
+
+    private void OnLoad(object sender, EventArgs e)
+    {
+        try
+        {
+            object ocx = rdp.Ocx();
+            PipIpc.Start(this);
+            status.Text = "mstscax 已嵌入。CUA 管道 omo-pip 已开。" + ReadChildStatus();
+            if (ChildSessionsEnabled())
+            {
+                BeginInvoke(new Action(delegate() { OnConnect(this, EventArgs.Empty); }));
+            }
+        }
+        catch (Exception ex)
+        {
+            status.Text = "mstscax 嵌入失败: " + ex.Message;
+        }
+    }
+
+    private void OnEnable(object sender, EventArgs e)
+    {
+        string exe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "omo-pip-enable.exe");
+        if (!File.Exists(exe))
+        {
+            status.Text = "找不到 " + exe;
+            return;
+        }
+        ProcessStartInfo psi = new ProcessStartInfo();
+        psi.FileName = exe;
+        psi.UseShellExecute = true;
+        psi.Verb = "runas";
+        try
+        {
+            Process.Start(psi);
+            status.Text = "已请求管理员权限。点允许后，再点一次本按钮刷新状态，或直接点连接。";
+        }
+        catch (Exception ex)
+        {
+            status.Text = "提权取消或失败: " + ex.Message;
+        }
+    }
+
+    private void OnConnect(object sender, EventArgs e)
+    {
+        if (!ChildSessionsEnabled())
+        {
+            status.Text = "子会话功能还没开。" + ReadChildStatus() + " 先点启用并允许 UAC。";
+            return;
+        }
+        try
+        {
+            object ocx = rdp.Ocx();
+            Set(ocx, "Server", "localhost");
+            Set(ocx, "UserName", Environment.UserName);
+            desktopWidth = 1920;
+            desktopHeight = 1080;
+            Set(ocx, "DesktopWidth", desktopWidth);
+            Set(ocx, "DesktopHeight", desktopHeight);
+            object advanced = Get(ocx, "AdvancedSettings7");
+            if (advanced == null)
+            {
+                advanced = Get(ocx, "AdvancedSettings2");
+            }
+            if (advanced != null)
+            {
+                Set(advanced, "SmartSizing", true);
+                Set(advanced, "EnableCredSspSupport", true);
+                TrySet(advanced, "allowBackgroundInput", 1);
+                if (password.Text.Length > 0)
+                {
+                    Set(advanced, "ClearTextPassword", password.Text);
+                }
+            }
+            object basic = Get(ocx, "AdvancedSettings");
+            if (basic != null)
+            {
+                TrySet(basic, "allowBackgroundInput", 1);
+            }
+            IMsRdpExtendedSettings ext = (IMsRdpExtendedSettings)ocx;
+            object child = true;
+            ext.put_Property("ConnectToChildSession", ref child);
+            object readBack;
+            ext.get_Property("ConnectToChildSession", out readBack);
+            Invoke(ocx, "Connect");
+            connected = false;
+            status.Text = "正在连接子会话，ConnectToChildSession=" + readBack + "。登录完成前不接受输入。";
+            BeginReadyPoll();
+        }
+        catch (Exception ex)
+        {
+            status.Text = "连接失败: " + ex.GetBaseException().Message;
+        }
+    }
+
+    private System.Windows.Forms.Timer readyTimer;
+
+    private void BeginReadyPoll()
+    {
+        if (readyTimer == null)
+        {
+            readyTimer = new System.Windows.Forms.Timer();
+            readyTimer.Interval = 400;
+            readyTimer.Tick += OnReadyTick;
+        }
+        readyTimer.Start();
+    }
+
+    private void OnReadyTick(object sender, EventArgs e)
+    {
+        try
+        {
+            object flag = Get(rdp.Ocx(), "Connected");
+            if (Convert.ToInt32(flag) == 0)
+            {
+                return;
+            }
+            int hr = armed ? Sink().SendMouseMoveEvent(1, 1) : 0;
+            if (hr < 0)
+            {
+                SetForegroundWindow(Handle);
+                hr = Sink().SendMouseMoveEvent(1, 1);
+            }
+            if (hr < 0)
+            {
+                return;
+            }
+            connected = true;
+            readyTimer.Stop();
+            status.Text = "会话保持中  关闭窗口不会注销";
+            ApplyShield();
+            BeginInvoke(new Action(delegate
+            {
+                QuietNewChildSession();
+            }));
+        }
+        catch (Exception ex)
+        {
+            status.Text = "等待登录: " + ex.GetBaseException().Message;
+        }
+    }
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    private static extern bool WTSGetChildSessionId(out uint sessionId);
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    private static extern bool WTSQuerySessionInformation(IntPtr server, uint sessionId, int infoClass, out IntPtr buffer, out uint bytes);
+
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(IntPtr memory);
+
+    private static bool ChildSessionsEnabled()
+    {
+        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "omo-pip", "child-session.txt");
+        if (!File.Exists(path))
+        {
+            return false;
+        }
+        string text = File.ReadAllText(path);
+        return text.IndexOf("enabled=True") >= 0;
+    }
+
+    private static string ReadChildStatus()
+    {
+        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "omo-pip", "child-session.txt");
+        if (!File.Exists(path))
+        {
+            return " 子会话尚未启用。";
+        }
+        return " " + File.ReadAllText(path).Replace("\r\n", " | ");
+    }
+
+    private static bool TryReadSid(out uint sid)
+    {
+        sid = 0;
+        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "omo-pip", "child-session.txt");
+        if (!File.Exists(path))
+        {
+            return false;
+        }
+        string[] lines = File.ReadAllLines(path);
+        bool enabled = false;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            if (lines[i].StartsWith("enabled=True"))
+            {
+                enabled = true;
+            }
+            if (lines[i].StartsWith("sid="))
+            {
+                uint.TryParse(lines[i].Substring(4), out sid);
+            }
+        }
+        return enabled && sid != 0 && sid != 4294967295;
+    }
+
+    private static void Set(object target, string name, object value)
+    {
+        target.GetType().InvokeMember(name, BindingFlags.SetProperty, null, target, new object[] { value });
+    }
+
+    private static object Get(object target, string name)
+    {
+        return target.GetType().InvokeMember(name, BindingFlags.GetProperty, null, target, null);
+    }
+
+    private static object Invoke(object target, string name)
+    {
+        return target.GetType().InvokeMember(name, BindingFlags.InvokeMethod, null, target, null);
+    }
+
+    // cua_down: answer first, then close on the UI thread. The short delay lets
+    // the pipe worker write the reply before the process exits.
+    private string Shutdown()
+    {
+        shuttingDown = true;
+        Thread closer = new Thread(delegate()
+        {
+            Thread.Sleep(300);
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate { Close(); });
+            }
+            catch (Exception)
+            {
+                // No handle any more: the process exits on its own.
+            }
+        });
+        closer.IsBackground = true;
+        closer.Start();
+        Dictionary<string, object> result = new Dictionary<string, object>();
+        result["shuttingDown"] = true;
+        return PipJson.Ok(result);
+    }
+
+    internal string HandleCommand(string line)
+    {
+        string inner;
+        string refusal = HostIngress.Open(line, out inner);
+        if (refusal != null) return refusal;
+        if (inner == null)
+        {
+            // Legacy clients can use Fast or observe; Human requires an envelope.
+            refusal = HostIngress.Admit(line);
+            if (refusal != null) return refusal;
+        }
+        else line = inner;
+        string lifecycle;
+        try
+        {
+            lifecycle = PipJson.String(PipJson.Parse(line), "cmd", "");
+        }
+        catch (Exception)
+        {
+            lifecycle = "";
+        }
+        if (lifecycle == "shutdown")
+        {
+            return Shutdown();
+        }
+        if (seamUi != null || InvokeRequired)
+        {
+            // The pipe worker waits between units; the UI thread remains free
+            // to process the physical cut button. Never restamp this request.
+            try
+            {
+                Dictionary<string, object> request = PipJson.Parse(line);
+                string command = PipJson.String(request, "cmd", "");
+                // Third check of the per-action mode contract (schema, bridge, host),
+                // then the one shared route choice. Both are pure (HostRouter): a
+                // violation is answered before anything below can send input, and
+                // every other command lands on exactly one named route.
+                HostModeDecision decision = HostModeDecision.Decide(command, request);
+                return HostRouter.Run(this, decision, line);
+            }
+            catch (Exception ex)
+            {
+                return PipJson.Fail("error", ex.GetBaseException().Message);
+            }
+        }
+        try
+        {
+            Dictionary<string, object> cmd = PipJson.Parse(line);
+            string name = PipJson.String(cmd, "cmd", "");
+            // The UI thread is the second entry of the same route choice: the
+            // routes the worker defers, plus status and observation.
+            HostModeDecision verdict = HostModeDecision.Decide(name, cmd);
+            HostRoute route = HostRouter.Select(verdict);
+            switch (route)
+            {
+                case HostRoute.Refused:
+                    return verdict.ToJson();
+                case HostRoute.Status:
+                    return StatusReply(null);
+                case HostRoute.FastMove:
+                case HostRoute.FastClick:
+                case HostRoute.FastScroll:
+                case HostRoute.FastKey:
+                    {
+                        string denied = RejectInput(PipJson.String(cmd, "lease", ""));
+                        if (denied != null) return denied;
+                        if (!connected)
+                        {
+                            return PipJson.Fail("not_connected", "Child session is not logged in yet.");
+                        }
+                        if (route == HostRoute.FastMove)
+                        {
+                            uint dx;
+                            uint dy;
+                            ToDesktop(PipJson.Int(cmd, "x", 0), PipJson.Int(cmd, "y", 0), out dx, out dy);
+                            MoveAgentPointer(dx, dy);
+                            return PipJson.Ok(PointResult(cmd, dx, dy));
+                        }
+                        if (route == HostRoute.FastClick)
+                        {
+                            return DoClick(cmd);
+                        }
+                        if (route == HostRoute.FastScroll)
+                        {
+                            return DoScroll(cmd);
+                        }
+                        return DoKey(cmd);
+                    }
+                case HostRoute.Observe:
+                    if (!connected && name != "windows" && name != "tree")
+                    {
+                        return PipJson.Fail("not_connected", "Child session is not logged in yet.");
+                    }
+                    return AskHelper(line);
+                case HostRoute.Deferred:
+                    if (!connected)
+                    {
+                        return PipJson.Fail("not_connected", "Child session is not logged in yet.");
+                    }
+                    return AskHelper(name == "window_shot" ? line.Replace("\"cmd\":\"window_shot\"", "\"cmd\":\"shot\"") : line);
+            }
+            // Worker-only routes (drag, the human actions) and anything the host
+            // does not know never run from here.
+            return PipJson.Fail("unknown_cmd", name);
+        }
+        catch (Exception ex)
+        {
+            return PipJson.Fail("error", ex.GetBaseException().Message);
+        }
+    }
+
+    // ---- IHostCommandTarget: what each worker route runs on this form ------------
+
+    void IHostCommandTarget.ShowMode(string mode)
+    {
+        ShowModeIndicator(mode);
+    }
+
+    // Worker thread. Admits one input action for lease. Order matters:
+    //   1. the request itself must be valid (armed, connected, current
+    //      lease) - a stale or cut request sends nothing at all, not even an
+    //      owed key-up;
+    //   2. everything an earlier action still owes is released, but only to
+    //      the destination it went to (CleanupOwed);
+    //   3. if anything is still owed the action is refused input_stuck.
+    // The report of step 2 is kept for EndInput, which adds it to the reply.
+    // The lane is held until EndInput, so a second input command is refused
+    // at once instead of being queued.
+    string IHostCommandTarget.BeginInput(string lease)
+    {
+        if (!inputLane.TryEnter()) return PipJson.Fail(StopCodes.InputBusy, StopCodes.Message(StopCodes.InputBusy));
+        admissionCleanup = null;
+        holdContext = null;
+        string refused;
+        try
+        {
+            refused = OnUi(delegate
+            {
+                string invalid = RejectCode(lease);
+                if (invalid != null) return PipJson.Fail(invalid, StopCodes.Message(invalid));
+                Dictionary<string, object> report = CleanupOwed(CleanupAuthority.Request);
+                if (report != null) admissionCleanup = report;
+                return InputStuck() ? PipJson.Fail(StopCodes.InputStuck, StopCodes.Message(StopCodes.InputStuck)) : null;
+            });
+        }
+        catch (Exception ex)
+        {
+            inputLane.Exit();
+            return PipJson.Fail("error", ex.GetBaseException().Message);
+        }
+        if (refused != null)
+        {
+            // The refusal carries the cleanup report: what was tried, what
+            // was withheld and why.
+            Dictionary<string, object> report = admissionCleanup;
+            inputLane.Exit();
+            admissionCleanup = null;
+            return report == null ? refused : WithCleanup(refused, report);
+        }
+        return null;
+    }
+
+    string IHostCommandTarget.EndInput(string reply)
+    {
+        Dictionary<string, object> report = admissionCleanup;
+        admissionCleanup = null;
+        holdContext = null;
+        inputLane.Exit();
+        return reply != null && report != null ? WithCleanup(reply, report) : reply;
+    }
+
+    private static string WithCleanup(string reply, Dictionary<string, object> report)
+    {
+        Dictionary<string, object> root;
+        try
+        {
+            root = new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(reply) as Dictionary<string, object>;
+        }
+        catch (Exception)
+        {
+            return reply;
+        }
+        if (root == null) return reply;
+        root["cleanup"] = report;
+        return new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(root);
+    }
+    string IHostCommandTarget.Status()
+    {
+        // The helper round trip runs here, never on the UI thread.
+        object cursor = ObserveChildCursor();
+        return OnUi(delegate { return StatusReply(cursor); });
+    }
+
+    string IHostCommandTarget.Observe(string line)
+    {
+        if (!OnUi(delegate { return connected; }))
+            return PipJson.Fail("not_connected", "Child session is not connected.");
+        return AskHelper(line);
+    }
+
+    string IHostCommandTarget.Defer(string line)
+    {
+        return (string)Invoke(new Func<string>(delegate() { return HandleCommand(line); }));
+    }
+
+    string IHostCommandTarget.Drag(Dictionary<string, object> request)
+    {
+        // Fast and human drag: DoDragOnWorker reads the mode from this request.
+        return DoDragOnWorker(request);
+    }
+
+    string IHostCommandTarget.HumanPointer(HostRoute action, Dictionary<string, object> request)
+    {
+        return HumanPointerAction(action, request);
+    }
+
+    string IHostCommandTarget.FastType(Dictionary<string, object> request)
+    {
+        return FastTypeOnWorker(request);
+    }
+
+    string IHostCommandTarget.HumanType(Dictionary<string, object> request)
+    {
+        return TypePaced(request);
+    }
+
+    string IHostCommandTarget.HumanKey(Dictionary<string, object> request)
+    {
+        return KeyPaced(request);
+    }
+
+    // UI thread. `cursor` is the child session's real pointer as observed by
+    // the caller (a worker that could afford the helper round trip), or null
+    // when it could not be observed: failed or hidden. Null is reported as
+    // null; the host keeps no older position to repeat.
+    private string StatusReply(object cursor)
+    {
+        return PipJson.Ok(HostStatus.Info(connected, rdp.ClientSize.Width, rdp.ClientSize.Height, desktopWidth, desktopHeight, armed,
+            armed && connected ? gate.Lease : null, cursor));
+    }
+
+    // Pipe worker. Fast typing: the lease is re-checked before every unit.
+    private string FastTypeOnWorker(Dictionary<string, object> request)
+    {
+        string text = PipJson.String(request, "text", "");
+        string lease = PipJson.String(request, "lease", "");
+        int offset = 0;
+        do
+        {
+            int count = offset == text.Length ? 0 :
+                (char.IsSurrogatePair(text, offset) ? 2 : 1);
+            string part = text.Substring(offset, count);
+            string failure = (string)Invoke(new Func<string>(delegate
+            {
+                string denied = RejectInput(lease);
+                if (denied == null) SendText(part);
+                return denied;
+            }));
+            if (failure != null) return failure;
+            offset += count;
+            if (offset < text.Length) Thread.Sleep(12);
+        } while (offset < text.Length);
+        return PipJson.Ok(new Dictionary<string, object> { { "length", text.Length } });
+    }
+
+    internal void SetStatus(string text)
+    {
+        // Test seam: a form without a window has no status bar to update.
+        if (seamUi != null) return;
+        if (InvokeRequired)
+        {
+            BeginInvoke(new Action(delegate() { status.Text = text; }));
+            return;
+        }
+        status.Text = text;
+    }
+
+
+    private string DoClick(Dictionary<string, object> cmd)
+    {
+        int x = PipJson.Int(cmd, "x", 0);
+        int y = PipJson.Int(cmd, "y", 0);
+        string button = PipJson.String(cmd, "button", "left");
+        int buttonType = button == "right" ? 1 : button == "middle" ? 2 : 0;
+        bool ToWindow = false;
+        uint dx = 0;
+        uint dy = 0;
+        try
+        {
+            ToWindow = MapWindowPoint(cmd, x, y, out dx, out dy);
+        }
+        catch (Exception ex)
+        {
+            // A window was named but its rect could not be mapped: refuse
+            // rather than fall back to the desktop point.
+            return PipJson.Fail("invalid_argument", ex.GetBaseException().Message);
+        }
+        if (!ToWindow)
+        {
+            try
+            {
+                ToDesktop(x, y, out dx, out dy);
+            }
+            catch (Exception ex)
+            {
+                return PipJson.Fail("invalid_argument", ex.GetBaseException().Message);
+            }
+        }
+        MoveAgentPointer(dx, dy);
+        Input(delegate(IMsRdpInputSink sink) { return sink.SendMouseButtonEvent(buttonType, -1, dx, dy); }, "down");
+        Input(delegate(IMsRdpInputSink sink) { return sink.SendMouseButtonEvent(buttonType, 0, dx, dy); }, "up");
+        return PipJson.Ok(PointResult(cmd, dx, dy));
+    }
+
+    private string DoScroll(Dictionary<string, object> cmd)
+    {
+        int x = PipJson.Int(cmd, "x", desktopWidth / 2);
+        int y = PipJson.Int(cmd, "y", desktopHeight / 2);
+        int delta = PipJson.Int(cmd, "delta", 120);
+        uint dx;
+        uint dy;
+        ToDesktop(x, y, out dx, out dy);
+        MoveAgentPointer(dx, dy);
+        Input(delegate(IMsRdpInputSink sink) { return sink.SendMouseWheelEvent(unchecked((ushort)delta)); }, "wheel");
+        return PipJson.Ok(PointResult(cmd, dx, dy));
+    }
+
+    private string RejectInput(string lease)
+    {
+        string code = RejectCode(lease);
+        return code == null ? null : PipJson.Fail(code, StopCodes.Message(code));
+    }
+
+    private void SendText(string text)
+    {
+        for (int i = 0; i < text.Length; i++)
+        {
+            ushort code = text[i];
+            Input(delegate(IMsRdpInputSink sink) { return sink.SendKeyboardEvent(1, code, 0, 0, 0); }, "unicode-down");
+            Input(delegate(IMsRdpInputSink sink) { return sink.SendKeyboardEvent(1, code, -1, 0, 0); }, "unicode-up");
+        }
+    }
+
+    private string DoKey(Dictionary<string, object> cmd)
+    {
+        // Fast key: the same strict request shape as the human chord. A
+        // malformed vk (true, "65", 0, 1.5) is refused; it is never coerced.
+        KeyRequest request;
+        string problem;
+        if (!KeyRequest.TryParse(cmd, out request, out problem))
+        {
+            return PipJson.Fail("invalid_argument", problem);
+        }
+        KeyChord chord = request.Chord();
+        for (int i = 0; i < chord.Steps.Count; i++)
+        {
+            SendScan(chord.Steps[i].Vk, chord.Steps[i].Down);
+        }
+        Dictionary<string, object> result = new Dictionary<string, object>();
+        result["vk"] = request.Vk;
+        return PipJson.Ok(result);
+    }
+
+    // ---- human keyboard ----------------------------------------------------------
+    // Both run on the pipe worker through HumanKeyboard (human-keyboard.cs):
+    // the original lease, the child session, console, helper and foreground
+    // window are captured when the action starts and re-checked before every
+    // unit or chord step and after every wait. Text is paced by PacedTyping
+    // one grapheme cluster per beat; there is no UTF-16 fallback.
+
+    private string TypePaced(Dictionary<string, object> request)
+    {
+        string text = PipJson.String(request, "text", "");
+        string lease = PipJson.String(request, "lease", "");
+        ActionContext context;
+        string refused = CaptureKeyboardContext(lease, out context);
+        if (refused != null) return refused;
+        return HumanKeyboard.Type(text, new FormHumanHost(this, context));
+    }
+
+    private string KeyPaced(Dictionary<string, object> request)
+    {
+        string lease = PipJson.String(request, "lease", "");
+        KeyRequest key;
+        string problem;
+        // Refused before anything is read or sent: vk:true is not a key.
+        if (!KeyRequest.TryParse(request, out key, out problem))
+        {
+            return PipJson.Fail("invalid_argument", problem);
+        }
+        ActionContext context;
+        string refused = CaptureKeyboardContext(lease, out context);
+        if (refused != null) return refused;
+        return HumanKeyboard.Key(key, new FormHumanHost(this, context));
+    }
+
+    // Worker thread. The context a keyboard action is planned for: the
+    // session facts plus one verified focus reading. Null, or the reply that
+    // says why nothing can be sent. A missing/stale lease is refused here so
+    // the request never reaches a send.
+    private string CaptureKeyboardContext(string lease, out ActionContext context)
+    {
+        context = null;
+        string code = HumanCancelReason(lease) ?? OnUi(delegate { return RejectCode(lease); });
+        if (code != null)
+        {
+            return HumanKeyboardStop(code, null);
+        }
+        context = ReadContextBase(out code);
+        if (context == null) return HumanKeyboardStop(code, null);
+        RealCursor focus = ReadRealCursor(context.Session);
+        if (focus != null && focus.Session != context.Session)
+        {
+            return HumanKeyboardStop(StopCodes.HelperChanged, null);
+        }
+        // Explicit FocusKnown guard: the helper must have resolved the
+        // foreground window AND a focused control distinct from it.
+        if (focus == null || focus.Pid <= 0 || !focus.FocusKnown || !focus.FocusResolved)
+        {
+            return HumanKeyboardStop(StopCodes.FocusUnverified, null);
+        }
+        context.Lease = lease;
+        context.FillFocus(focus.Pid, focus.Session, focus.Foreground, focus.ForegroundPid, focus.ForegroundThread,
+            focus.FocusHwnd, focus.FocusClass, focus.FocusCtrlId, focus.FocusResolved);
+        return null;
+    }
+
+    private static string HumanKeyboardStop(string code, Dictionary<string, object> extra)
+    {
+        Dictionary<string, object> root = new Dictionary<string, object>();
+        root["ok"] = false;
+        root["code"] = code;
+        root["message"] = StopCodes.Message(code);
+        if (extra != null)
+        {
+            foreach (KeyValuePair<string, object> pair in extra)
+            {
+                root[pair.Key] = pair.Value;
+            }
+        }
+        return new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(root);
+    }
+
+    private static Dictionary<string, object> Point(int x, int y)
+    {
+        Dictionary<string, object> point = new Dictionary<string, object>();
+        point["x"] = x;
+        point["y"] = y;
+        return point;
+    }
+
+    // UI thread. Tracks what is held so a cut can release it.
+    private void SendScan(int vk, bool down)
+    {
+        uint scanEx = PipInput.MapVirtualKey((uint)vk, 4);
+        ushort scan = (ushort)(scanEx & 0xFF);
+        short extended = (short)(((scanEx & 0xFF00) != 0) ? -1 : 0);
+        short keyUp = (short)(down ? 0 : -1);
+        Input(delegate(IMsRdpInputSink sink) { return sink.SendKeyboardEvent(0, scan, keyUp, 0, extended); }, down ? "scan-down" : "scan-up");
+        if (down) Owe(new OwedRelease(OwedKind.Scan, vk));
+        else Forget(OwedKind.Scan, vk);
+    }
+
+    private IMsRdpInputSink Sink()
+    {
+        if (seamSink != null) return seamSink();
+        return (IMsRdpInputSink)rdp.Ocx();
+    }
+
+    private void Input(Func<IMsRdpInputSink, int> call, string action)
+    {
+        int hr = call(Sink());
+        if (hr < 0 && holdContext == null)
+        {
+            // Test seam: a form without a window has no Handle to bring to front.
+            if (seamSink == null) SetForegroundWindow(Handle);
+            hr = call(Sink());
+        }
+        Require(hr, action);
+    }
+
+    private static void TrySet(object target, string name, object value)
+    {
+        try
+        {
+            Set(target, name, value);
+        }
+        catch (MissingMethodException)
+        {
+        }
+        catch (TargetInvocationException)
+        {
+        }
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    private static void Require(int hr, string action)
+    {
+        if (hr < 0)
+        {
+            throw new InvalidOperationException(action + " hr=0x" + hr.ToString("X8"));
+        }
+    }
+
+    private void ToDesktop(int x, int y, out uint dx, out uint dy)
+    {
+        if (x < 0 || x >= desktopWidth || y < 0 || y >= desktopHeight)
+            throw new ArgumentOutOfRangeException("point", "Outside native child desktop.");
+        dx = (uint)x;
+        dy = (uint)y;
+    }
+
+    private static Dictionary<string, object> PointResult(Dictionary<string, object> cmd, uint dx, uint dy)
+    {
+        Dictionary<string, object> result = new Dictionary<string, object>();
+        result["x"] = PipJson.Int(cmd, "x", 0);
+        result["y"] = PipJson.Int(cmd, "y", 0);
+        result["desktopX"] = dx;
+        result["desktopY"] = dy;
+        return result;
+    }
+
+    // True when the request names a window and its rect maps the point inside
+    // the child desktop (dx, dy set). False only when no window is named.
+    // Throws when a window is named but cannot be used: an unknown handle, an
+    // empty rect, or a point that would fall outside the child desktop. The
+    // documented fallback (a shot size below 1 means the window size) stays.
+    private bool MapWindowPoint(Dictionary<string, object> cmd, int x, int y, out uint dx, out uint dy)
+    {
+        dx = 0;
+        dy = 0;
+        long hwnd = 0;
+        object raw;
+        if (!cmd.TryGetValue("hwnd", out raw) || raw == null || !long.TryParse(Convert.ToString(raw), out hwnd) || hwnd == 0)
+        {
+            return false;
+        }
+        if (hwnd < 0)
+        {
+            throw new InvalidOperationException("hwnd must be a positive window handle.");
+        }
+        string reply = AskHelper("{\"cmd\":\"rect\",\"hwnd\":" + hwnd + "}");
+        Dictionary<string, object> parsed = new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(reply) as Dictionary<string, object>;
+        if (parsed == null || !parsed.ContainsKey("ok") || !Convert.ToBoolean(parsed["ok"]))
+        {
+            throw new InvalidOperationException("window rect unavailable");
+        }
+        Dictionary<string, object> rect = parsed["result"] as Dictionary<string, object>;
+        if (rect == null)
+        {
+            throw new InvalidOperationException("window rect unavailable");
+        }
+        string problem = WindowMap.TryMap(Convert.ToInt32(rect["x"]), Convert.ToInt32(rect["y"]), Convert.ToInt32(rect["w"]), Convert.ToInt32(rect["h"]),
+            x, y, PipJson.Int(cmd, "shotWidth", 0), PipJson.Int(cmd, "shotHeight", 0), desktopWidth, desktopHeight, out dx, out dy);
+        if (problem != null)
+        {
+            throw new InvalidOperationException(problem);
+        }
+        return true;
+    }
+
+    private void OnKill(object sender, EventArgs e)
+    {
+        gate.Toggle();
+        // Publish the new gate to the pipe workers: a human action sleeping
+        // between units wakes on the event and its next check reports the
+        // cut (disarmed) or the handback (stale_input, a fresh lease).
+        gateArmedMirror = armed;
+        gateLeaseMirror = gate.Lease;
+        gateChanged.Set();
+        if (!armed)
+        {
+            // Everything this process still owes is let go where it was
+            // pressed - only to the same child - without a lease.
+            ReleaseHeldKeys();
+            AbortHelperSessions();
+        }
+        killButton.Text = armed ? "切断" : "恢复";
+        killButton.BackColor = armed ? Color.FromArgb(176, 48, 40) : Color.FromArgb(40, 120, 70);
+        chrome.BackColor = armed ? Color.FromArgb(20, 20, 22) : Color.FromArgb(90, 28, 24);
+        status.Text = armed ? "omo  1920×1080  拖动边缘可缩放" : "已切断 AI 操控";
+        ApplyShield();
+        if (!armed && connected) rdp.Focus();
+        else RefreshMarkerFromRealCursor();
+    }
+
+    private void OnChromeDown(object sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left)
+        {
+            return;
+        }
+        ReleaseCapture();
+        SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        const int WmNcHitTest = 0x84;
+        const int HtLeft = 10;
+        const int HtRight = 11;
+        const int HtTop = 12;
+        const int HtTopLeft = 13;
+        const int HtTopRight = 14;
+        const int HtBottom = 15;
+        const int HtBottomLeft = 16;
+        const int HtBottomRight = 17;
+        const int HtCaption = 2;
+        if (m.Msg == WmNcHitTest && armed)
+        {
+            Point local = PointToClient(Cursor.Position);
+            int edge = 6;
+            bool left = local.X <= edge;
+            bool right = local.X >= ClientSize.Width - edge;
+            bool top = local.Y <= edge;
+            bool bottom = local.Y >= ClientSize.Height - edge;
+            if (top && left)
+            {
+                m.Result = (IntPtr)HtTopLeft;
+                return;
+            }
+            if (top && right)
+            {
+                m.Result = (IntPtr)HtTopRight;
+                return;
+            }
+            if (bottom && left)
+            {
+                m.Result = (IntPtr)HtBottomLeft;
+                return;
+            }
+            if (bottom && right)
+            {
+                m.Result = (IntPtr)HtBottomRight;
+                return;
+            }
+            if (left)
+            {
+                m.Result = (IntPtr)HtLeft;
+                return;
+            }
+            if (right)
+            {
+                m.Result = (IntPtr)HtRight;
+                return;
+            }
+            if (top)
+            {
+                m.Result = (IntPtr)HtTop;
+                return;
+            }
+            if (bottom)
+            {
+                m.Result = (IntPtr)HtBottom;
+                return;
+            }
+            if (local.Y > chrome.Height)
+            {
+                m.Result = (IntPtr)HtCaption;
+                return;
+            }
+        }
+        base.WndProc(ref m);
+    }
+
+    private void ApplyShield()
+    {
+        if (shield.IsDisposed || Disposing) return;
+        if (!armed || !Visible || !connected || WindowState == FormWindowState.Minimized || rdp.IsDisposed)
+        {
+            if (shield.Visible) shield.Hide();
+            SyncPointer();
+            return;
+        }
+        Rectangle bounds = rdp.RectangleToScreen(rdp.ClientRectangle);
+        if (shield.Bounds != bounds) shield.Bounds = bounds;
+        if (!shield.Visible) shield.Show(this);
+        SyncPointer();
+    }
+
+    private string AskHelper(string line)
+    {
+        return AskHelper(line, 4000, true, false);
+    }
+
+    // A helper request in flight that a cut may abort. `Thread` is a real handle
+    // to the pipe worker, so the UI thread can cancel its pending read without
+    // waiting: CancelSynchronousIo returns at once. Guarded by helperLock.
+    private sealed class HelperSession
+    {
+        public NamedPipeClientStream Pipe;
+        public IntPtr Thread;
+        public volatile bool Aborted;
+    }
+    // A connect-phase failure: the request was not written, so a retry is safe.
+    private sealed class HelperConnectException : IOException
+    {
+        internal HelperConnectException(string message, Exception inner) : base(message, inner)
+        {
+        }
+    }
+    private readonly object helperLock = new object();
+    private readonly List<HelperSession> helperSessions = new List<HelperSession>();
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentThread();
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DuplicateHandle(IntPtr sourceProcess, IntPtr sourceThread, IntPtr targetProcess, out IntPtr target, uint access, bool inherit, uint options);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CancelSynchronousIo(IntPtr thread);
+
+    // One request/reply with the child session helper. The helper must be the
+    // one in the WTS child session: its pid is checked after connecting.
+    // `abortable` registers the pipe so OnKill can signal it; the helper then
+    // stops a relative move within one step and answers stopReason "aborted".
+    private string AskHelper(string line, int timeoutMs, bool startHelper, bool abortable)
+    {
+        if (seamHelper != null) return seamHelper(line, timeoutMs, startHelper, abortable);
+        uint sid;
+        if (!WTSGetChildSessionId(out sid) || sid == uint.MaxValue || sid == Process.GetCurrentProcess().SessionId)
+            return PipJson.Fail("no_child", "No separate child session.");
+        if (!HelperRunning())
+        {
+            if (!startHelper) return PipJson.Fail("no_helper", "The child session helper is not running.");
+            StartHelperInChild(sid);
+        }
+        Dictionary<string, object> request = PipJson.Parse(line);
+        request["expectedSession"] = sid;
+        Stopwatch clock = Stopwatch.StartNew();
+        HelperSession session = new HelperSession();
+        session.Pipe = null;
+        while (true)
+        {
+            // A helper that was just started may not have created its pipe yet;
+            // a busy one (one command at a time) makes Connect fail at once.
+            // Both are retried until the deadline, so the caller decides by timeout.
+            try
+            {
+                return AskHelperOnce(request, sid, timeoutMs - (int)clock.ElapsedMilliseconds, abortable, session);
+            }
+            catch (IOException ex)
+            {
+                // Only a failure to CONNECT is retried (helper still starting
+                // or busy): nothing has been sent yet. Once the request was
+                // written, a broken pipe is answered and never repeated - a
+                // relative move must not be replayed on a guess.
+                if (!(ex is HelperConnectException))
+                {
+                    return PipJson.Fail("helper_unavailable", "The child session helper closed the connection; the request was not repeated.");
+                }
+                if (clock.ElapsedMilliseconds >= timeoutMs - 50)
+                {
+                    return PipJson.Fail("helper_unavailable", "The child session helper did not answer in time.");
+                }
+                Thread.Sleep(50);
+            }
+            catch (TimeoutException)
+            {
+                return PipJson.Fail("helper_unavailable", "The child session helper did not answer in time.");
+            }
+        }
+    }
+
+    private string AskHelperOnce(Dictionary<string, object> request, uint sid, int connectMs, bool abortable, HelperSession session)
+    {
+        if (connectMs < 1)
+        {
+            connectMs = 1;
+        }
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", HelperPipe, PipeDirection.InOut,
+            abortable ? PipeOptions.None : PipeOptions.Asynchronous))
+        {
+            session.Pipe = pipe;
+            try
+            {
+                pipe.Connect(connectMs);
+            }
+            catch (IOException ex)
+            {
+                throw new HelperConnectException(ex.Message, ex);
+            }
+            uint serverPid, serverSid;
+            if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out serverPid) ||
+                !ProcessIdToSessionId(serverPid, out serverSid) || serverSid != sid)
+                return PipJson.Fail("wrong_session", "Helper is not in the selected child session.");
+            bool registered = false;
+            try
+            {
+                if (abortable)
+                {
+                    IntPtr thread;
+                    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), out thread, 0, false, 2))
+                    {
+                        session.Thread = thread;
+                        lock (helperLock)
+                        {
+                            helperSessions.Add(session);
+                        }
+                        registered = true;
+                    }
+                }
+                if (!abortable)
+                {
+                    // The UI-thread guard has one deadline for connect, write AND reply.
+                    // Dispose the overlapped pipe on timeout; never resend a written request.
+                    var json = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(request);
+                    byte[] bytes = Encoding.UTF8.GetBytes(json + "\n");
+                    var write = pipe.WriteAsync(bytes, 0, bytes.Length);
+                    if (!write.Wait(Math.Max(0, connectMs - (int)elapsed.ElapsedMilliseconds)))
+                        throw new TimeoutException("Helper write timed out.");
+                    var read = new StreamReader(pipe, Encoding.UTF8).ReadLineAsync();
+                    if (!read.Wait(Math.Max(0, connectMs - (int)elapsed.ElapsedMilliseconds)))
+                        throw new TimeoutException("Helper reply timed out.");
+                    return read.Result ?? PipJson.Fail("empty", "helper returned nothing");
+                }
+                StreamWriter writer = new StreamWriter(pipe, new UTF8Encoding(false));
+                writer.AutoFlush = true;
+                writer.WriteLine(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(request));
+                StreamReader reader = new StreamReader(pipe, Encoding.UTF8);
+                string reply = reader.ReadLine();
+                return reply == null ? PipJson.Fail("empty", "helper returned nothing") : reply;
+            }
+            catch (IOException)
+            {
+                if (session.Aborted) throw new OperationCanceledException("The helper request was cancelled by a cut.");
+                throw;
+            }
+            finally
+            {
+                if (registered)
+                {
+                    lock (helperLock)
+                    {
+                        helperSessions.Remove(session);
+                    }
+                    CloseHandle(session.Thread);
+                }
+            }
+        }
+    }
+
+    // UI thread, on a cut. The pipe worker waiting for a relative move gets its
+    // read cancelled (CancelSynchronousIo never waits); its `using` then closes
+    // the pipe and the helper, which polls the pipe between sends, stops
+    // moving. If the worker is between requests the lease check stops it instead.
+    private void AbortHelperSessions()
+    {
+        List<HelperSession> snapshot;
+        lock (helperLock)
+        {
+            snapshot = new List<HelperSession>(helperSessions);
+        }
+        foreach (HelperSession session in snapshot)
+        {
+            session.Aborted = true;
+            CancelSynchronousIo(session.Thread);
+        }
+    }
+
+    // ---- child session's real cursor ---------------------------------------------
+
+    // The helper's pipe name. A QA host may pass a suffix to talk to a temp helper.
+    private static readonly string HelperPipe = "omo-pip-uia" + (Environment.GetCommandLineArgs().Length > 1 ? "-" + Environment.GetCommandLineArgs()[1] : "");
+
+    // Worker only. Reads the child session's real pointer and foreground
+    // window through the guarded helper command. Null when it cannot be
+    // confirmed: failed, hidden, or (when `expectedSession` is given) read
+    // by a helper in another session. Nothing is cached: the next action
+    // reads the cursor again, and a status that could not observe it reports
+    // no cursor.
+    private RealCursor ReadRealCursor(uint? expectedSession)
+    {
+        return ReadRealCursor(expectedSession, 4000, true);
+    }
+
+    // A bounded reading that never starts a helper: for calls inside a UI turn.
+    private RealCursor ReadRealCursor(uint? expectedSession, int timeoutMs, bool startHelper)
+    {
+        Dictionary<string, object> reply = ParseReply(AskHelper("{\"cmd\":\"cursor\"}", timeoutMs, startHelper, false));
+        if (reply == null || !IsTrue(reply, "ok")) return null;
+        Dictionary<string, object> result = reply["result"] as Dictionary<string, object>;
+        if (result == null || !result.ContainsKey("x") || !result.ContainsKey("y")) return null;
+        RealCursor cursor = new RealCursor();
+        cursor.X = Convert.ToInt32(result["x"]);
+        cursor.Y = Convert.ToInt32(result["y"]);
+        cursor.Visible = IsTrue(result, "visible");
+        cursor.Session = result.ContainsKey("sessionId") ? Convert.ToInt32(result["sessionId"]) : -1;
+        cursor.Pid = result.ContainsKey("pid") ? Convert.ToInt32(result["pid"]) : 0;
+        // Focus identity: only a helper that reports the foreground window,
+        // its thread and a focused control DISTINCT from that window can
+        // vouch for it. Anything missing leaves the focus unknown.
+        bool foregroundKnown = result.ContainsKey("foregroundHwnd") && result.ContainsKey("foregroundPid") && result.ContainsKey("foregroundThread");
+        bool controlKnown = result.ContainsKey("focusHwnd") && result.ContainsKey("focusClass") && result.ContainsKey("focusCtrlId") && result.ContainsKey("focusResolved");
+        cursor.FocusKnown = foregroundKnown && controlKnown && IsTrue(result, "focusResolved") && IsTrue(result, "foregroundKnown");
+        cursor.Foreground = foregroundKnown ? Convert.ToInt64(result["foregroundHwnd"]) : 0;
+        cursor.ForegroundPid = foregroundKnown ? Convert.ToInt32(result["foregroundPid"]) : 0;
+        cursor.ForegroundThread = foregroundKnown ? Convert.ToInt32(result["foregroundThread"]) : 0;
+        cursor.FocusResolved = cursor.FocusKnown && Convert.ToInt64(result["focusHwnd"]) != cursor.Foreground && Convert.ToInt64(result["focusHwnd"]) != 0;
+        cursor.FocusHwnd = controlKnown ? Convert.ToInt64(result["focusHwnd"]) : 0;
+        cursor.FocusClass = controlKnown ? Convert.ToString(result["focusClass"]) : null;
+        cursor.FocusCtrlId = controlKnown ? Convert.ToInt32(result["focusCtrlId"]) : 0;
+        if (expectedSession.HasValue && cursor.Session != expectedSession.Value) return null;
+        return cursor;
+    }
+
+    // Worker only, for cua_status: a cheap look at the real pointer, or null
+    // (= unavailable: no helper, no answer, failed or hidden) so the reply
+    // reports no cursor rather than an older one.
+    private object ObserveChildCursor()
+    {
+        if (!HelperRunning()) return null;
+        return HostStatus.CursorFromHelperReply(AskHelper("{\"cmd\":\"cursor\"}", 800, false, false));
+    }
+
+    private static Dictionary<string, object> ParseReply(string reply)
+    {
+        try
+        {
+            Dictionary<string, object> parsed = new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(reply) as Dictionary<string, object>;
+            return parsed != null && parsed.ContainsKey("ok") ? parsed : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsTrue(Dictionary<string, object> map, string key)
+    {
+        return HostStatus.IsTrue(map, key);
+    }
+
+    // After a resume the person may have left the child pointer anywhere: the
+    // marker follows the real cursor, read-only, never a sent position.
+    private void RefreshMarkerFromRealCursor()
+    {
+        if (!connected || !armed) return;
+        ThreadPool.QueueUserWorkItem(new WaitCallback(delegate(object state)
+        {
+            try
+            {
+                RealCursor cursor = ReadRealCursor(null);
+                if (cursor == null || !cursor.Visible) return;
+                int x = cursor.X;
+                int y = cursor.Y;
+                if (IsDisposed || !IsHandleCreated || Disposing) return;
+                BeginInvoke(new Action(delegate { MarkRealPointer(x, y); }));
+            }
+            catch (Exception)
+            {
+                // Read-only refresh; the next human action reads the cursor itself.
+            }
+        }));
+    }
+
+    private sealed class RealCursor
+    {
+        public int X;
+        public int Y;
+        public bool Visible;
+        public int Session;
+        public int Pid;
+        // The child foreground window and the focused control as the helper
+        // saw them; meaningful only when FocusKnown (a helper that does not
+        // report them, or that cannot resolve a control, cannot vouch).
+        public bool FocusKnown;
+        public long Foreground;
+        public int ForegroundPid;
+        public int ForegroundThread;
+        public bool FocusResolved;
+        public long FocusHwnd;
+        public string FocusClass;
+        public int FocusCtrlId;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint pid);
+    [DllImport("kernel32.dll")]
+    private static extern bool ProcessIdToSessionId(uint pid, out uint sid);
+
+    private static void QuietNewChildSession()
+    {
+        uint sid;
+        if (!WTSGetChildSessionId(out sid) || sid == 4294967295)
+        {
+            return;
+        }
+        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "omo-pip");
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "session-id.txt");
+        string previous = File.Exists(path) ? File.ReadAllText(path).Trim() : "";
+        if (previous == sid.ToString())
+        {
+            return;
+        }
+        string[] noise = new string[] { "Weixin", "WeChat", "WeChatAppEx", "DingTalk", "DingtalkLauncher", "Everything" };
+        foreach (Process process in Process.GetProcesses())
+        {
+            if ((uint)process.SessionId != sid)
+            {
+                continue;
+            }
+            for (int i = 0; i < noise.Length; i++)
+            {
+                if (string.Equals(process.ProcessName, noise[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        process.Kill();
+                    }
+                    catch (Exception)
+                    {
+                    }
+                    break;
+                }
+            }
+        }
+        File.WriteAllText(path, sid.ToString());
+    }
+
+    private bool HelperRunning()
+    {
+        uint sid;
+        if (!WTSGetChildSessionId(out sid) || sid == 4294967295)
+        {
+            return false;
+        }
+        foreach (Process process in Process.GetProcessesByName("omo-pip-uia"))
+        {
+            if ((uint)process.SessionId == sid)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void StartHelperInChild(uint sid)
+    {
+        // Interactive token, no elevation, credentials, triggers or console-side input.
+        dynamic scheduler = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", true));
+        scheduler.Connect();
+        dynamic folder = scheduler.GetFolder("\\");
+        dynamic task = scheduler.NewTask(0);
+        string account = System.Security.Principal.WindowsIdentity.GetCurrent().Name;
+        task.Principal.UserId = account;
+        task.Principal.LogonType = 3;
+        task.Settings.ExecutionTimeLimit = "PT0S";
+        task.Settings.DisallowStartIfOnBatteries = false;
+        task.Settings.StopIfGoingOnBatteries = false;
+        task.Actions.Create(0).Path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "omo-pip-uia.exe");
+        string name = "omo-pip-helper-" + Guid.NewGuid().ToString("N");
+        dynamic registered = folder.RegisterTaskDefinition(name, task, 2, account, null, 3);
+        try { registered.RunEx(null, 4, (int)sid, null); }
+        finally { folder.DeleteTask(name, 0); }
+    }
+
+
+    [DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+
+
+}
+
+// ---- shared host route ---------------------------------------------------------
+// The ONE place the host chooses what a pipe command runs. PipForm.HandleCommand
+// calls it from the pipe worker (Run) and from the UI thread (Select), so both
+// entries share one explicit table. Pure: the decision the contract already
+// made, no UI, no pipe, no input, so qa/host-route-test.cs drives the same
+// code with a recording target.
+
+internal enum HostRoute
+{
+    // The contract refused the command; the reply is the verdict.
+    Refused,
+    // Not a command this host runs. Always answered unknown_cmd.
+    Unknown,
+    Status,
+    // screenshot, shot, windows, tree: forwarded to the helper as they are.
+    Observe,
+    // rect, window_shot: only the UI thread entry serves them.
+    Deferred,
+    // Worker routes. DoDragOnWorker reads fast or human from the request.
+    FastDrag,
+    HumanDrag,
+    FastType,
+    HumanType,
+    HumanKey,
+    // Human pointer actions. Exactly these three exist; there is no default.
+    HumanMove,
+    HumanClick,
+    HumanScroll,
+    // UI-thread routes, deferred by the worker.
+    FastMove,
+    FastClick,
+    FastScroll,
+    FastKey
+}
+
+// What the routes run on. PipForm implements it; a test records what was reached.
+internal interface IHostCommandTarget
+{
+    // Called once for every valid input tool, before its route runs.
+    void ShowMode(string mode);
+    // Null when this target may run one input action now for the request's lease, else
+    // the refusal (input_busy: another input action is running; stale_input /
+    // disarmed / not_connected: the request itself is not valid and sends
+    // nothing, not even an owed key-up; input_stuck: earlier input is still
+    // owed and could not be released to its own destination). Never queues.
+    string BeginInput(string lease);
+    // Ends the input action BeginInput admitted and returns the reply, carrying
+    string EndInput(string reply);
+    string Status();
+    string Observe(string line);
+    string Defer(string line);
+    string Drag(Dictionary<string, object> request);
+    string HumanPointer(HostRoute action, Dictionary<string, object> request);
+    string FastType(Dictionary<string, object> request);
+    string HumanType(Dictionary<string, object> request);
+    string HumanKey(Dictionary<string, object> request);
+}
+
+internal static class HostRouter
+{
+    // The route of one contract decision. Every command name the host knows is
+    // listed; everything else, drag included in the wrong group, is Unknown.
+    internal static HostRoute Select(HostModeDecision decision)
+    {
+        if (!decision.IsValid) return HostRoute.Refused;
+        bool human = decision.Mode == ModeContract.Human;
+        switch (decision.Command)
+        {
+            case "status":
+                return HostRoute.Status;
+            case "screenshot":
+            case "shot":
+            case "windows":
+            case "tree":
+            case "element_at":
+            case "find":
+            case "hash":
+                return HostRoute.Observe;
+            case "rect":
+            case "window_shot":
+                return HostRoute.Deferred;
+            case "drag":
+                return human ? HostRoute.HumanDrag : HostRoute.FastDrag;
+            case "type":
+                return human ? HostRoute.HumanType : HostRoute.FastType;
+            case "key":
+                return human ? HostRoute.HumanKey : HostRoute.FastKey;
+            case "move":
+                return human ? HostRoute.HumanMove : HostRoute.FastMove;
+            case "click":
+                return human ? HostRoute.HumanClick : HostRoute.FastClick;
+            case "scroll":
+                return human ? HostRoute.HumanScroll : HostRoute.FastScroll;
+        }
+        return HostRoute.Unknown;
+    }
+
+    // The human pointer action a route names: "move", "click" or "scroll".
+    // Null for every other route: the host has no human pointer action for it,
+    // and nothing is ever read as a scroll by default.
+    internal static string HumanPointerName(HostRoute action)
+    {
+        if (action == HostRoute.HumanMove) return "move";
+        if (action == HostRoute.HumanClick) return "click";
+        if (action == HostRoute.HumanScroll) return "scroll";
+        return null;
+    }
+
+    // Pipe worker. Runs one command on `target` and returns the pipe reply.
+    // `line` is passed on untouched: this request is never restamped.
+    internal static string Run(IHostCommandTarget target, HostModeDecision decision, string line)
+    {
+        HostRoute route = Select(decision);
+        if (route == HostRoute.Refused) return decision.ToJson();
+        // One input action at a time. It is admitted or refused here, before
+        // anything is shown or read; a refusal is never queued for later.
+        bool input = decision.IsInputTool;
+        if (input)
+        {
+            string lease = PipJson.String(PipJson.Parse(line), "lease", "");
+            string refused = target.BeginInput(lease);
+            if (refused != null) return refused;
+        }
+        try
+        {
+            return RunAdmitted(target, decision, line, route, input);
+        }
+        catch
+        {
+            // An exception must not leave the lane held.
+            if (input) target.EndInput(null);
+            throw;
+        }
+    }
+
+    private static string RunAdmitted(IHostCommandTarget target, HostModeDecision decision, string line, HostRoute route, bool input)
+    {
+        if (input) target.ShowMode(decision.Mode);
+        Dictionary<string, object> request = PipJson.Parse(line);
+        string reply = RunRouted(target, route, request, line, decision.Command);
+        return input ? target.EndInput(reply) : reply;
+    }
+
+    private static string RunRouted(IHostCommandTarget target, HostRoute route, Dictionary<string, object> request, string line, string command)
+    {
+        switch (route)
+        {
+            case HostRoute.Status:
+                return target.Status();
+            case HostRoute.Observe:
+                return target.Observe(line);
+            case HostRoute.Deferred:
+            case HostRoute.FastMove:
+            case HostRoute.FastClick:
+            case HostRoute.FastScroll:
+            case HostRoute.FastKey:
+                return target.Defer(line);
+            case HostRoute.FastDrag:
+            case HostRoute.HumanDrag:
+                return target.Drag(request);
+            case HostRoute.HumanType:
+                return target.HumanType(request);
+            case HostRoute.HumanKey:
+                return target.HumanKey(request);
+            case HostRoute.FastType:
+                return target.FastType(request);
+            case HostRoute.HumanMove:
+            case HostRoute.HumanClick:
+            case HostRoute.HumanScroll:
+                return target.HumanPointer(route, request);
+        }
+        return PipJson.Fail("unknown_cmd", command);
+    }
+}
+
+// The body of a status reply. Pure, so the cursor rule is testable: the reply
+// reports exactly what was observed, null when the child cursor could not be
+// read or is hidden.
+internal static class HostStatus
+{
+    // The pointer a status reply reports for one helper "cursor" observation.
+    // Null unless the reply is ok and says the cursor is visible with x and y.
+    internal static object CursorFromHelperReply(string reply)
+    {
+        Dictionary<string, object> parsed;
+        try
+        {
+            parsed = new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(reply) as Dictionary<string, object>;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+        if (parsed == null || !IsTrue(parsed, "ok")) return null;
+        Dictionary<string, object> result = parsed.ContainsKey("result") ? parsed["result"] as Dictionary<string, object> : null;
+        if (result == null || !IsTrue(result, "visible") || !result.ContainsKey("x") || !result.ContainsKey("y")) return null;
+        try
+        {
+            return Point(Convert.ToInt32(result["x"]), Convert.ToInt32(result["y"]));
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    internal static Dictionary<string, object> Info(bool connected, int width, int height, int desktopWidth, int desktopHeight, bool armed, string lease, object cursor)
+    {
+        Dictionary<string, object> info = new Dictionary<string, object>();
+        info["running"] = true;
+        info["connected"] = connected;
+        info["width"] = width;
+        info["height"] = height;
+        info["desktopWidth"] = desktopWidth;
+        info["desktopHeight"] = desktopHeight;
+        info["armed"] = armed;
+        info["lease"] = lease;
+        info["input"] = "IMsRdpInputSink";
+        // Kept for compatibility. There is no global input mode any more: mode
+        // is chosen per action and sent with every input call.
+        info["humanInput"] = false;
+        info["modeModel"] = "per-action";
+        info["humanMode"] = "supported";
+        info["cursor"] = cursor;
+        return info;
+    }
+
+    internal static bool IsTrue(Dictionary<string, object> map, string key)
+    {
+        object value;
+        if (map == null || !map.TryGetValue(key, out value) || value == null) return false;
+        if (value is bool) return (bool)value;
+        try
+        {
+            return Convert.ToString(value) == "true";
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private static Dictionary<string, object> Point(int x, int y)
+    {
+        Dictionary<string, object> point = new Dictionary<string, object>();
+        point["x"] = x;
+        point["y"] = y;
+        return point;
+    }
+}
