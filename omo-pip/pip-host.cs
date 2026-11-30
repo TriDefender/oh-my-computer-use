@@ -234,6 +234,15 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
     {
         try
         {
+            // Launch the startup-marker helper before anything connects: it
+            // writes the volatile session markers the moment the RDP connect
+            // creates the child-session object, which is the only timing that
+            // reliably precedes that session's delayed startup pass.
+            string marker = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "omo-pip-marker.exe");
+            if (File.Exists(marker))
+            {
+                Process.Start(marker);
+            }
             object ocx = rdp.Ocx();
             PipIpc.Start(this);
             status.Text = "mstscax 已嵌入。CUA 管道 omo-pip 已开。" + ReadChildStatus();

@@ -56,6 +56,12 @@ jobs:
           & $csc @common '/main:EnableChild' /out:..\dist\omo-pip-enable.exe enable-child.cs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          # Session startup silencer: the host launches it at startup; it
+          # pre-seeds the volatile explorer markers that keep autostart apps
+          # out of fresh child sessions.
+          & $csc @common /out:..\dist\omo-pip-marker.exe pip-marker.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           # Smoke: the bridge must list the 15 tools, including the newest ones.
           $listed = ('{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | & ..\dist\omo-pip-mcp3.exe) -join "`n"
           foreach ($tool in @('cua_wait_for','cua_element_at','cua_click','cua_up')) {
@@ -65,7 +71,7 @@ jobs:
 
       - name: Package
         shell: pwsh
-        run: Compress-Archive -Path dist\omo-pip-mcp3.exe, dist\omo-pip-keep.exe, dist\omo-pip-uia.exe, dist\omo-pip-enable.exe -DestinationPath dist\oh-my-computer-use-binaries.zip -Force
+        run: Compress-Archive -Path dist\omo-pip-mcp3.exe, dist\omo-pip-keep.exe, dist\omo-pip-uia.exe, dist\omo-pip-enable.exe, dist\omo-pip-marker.exe -DestinationPath dist\oh-my-computer-use-binaries.zip -Force
 
       - name: Create release
         env:
@@ -73,7 +79,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = '${{ inputs.tag }}'
-          $args = @($tag, '--title', "oh-my-computer-use $tag", '--notes', "Standalone binaries built from commit ${{ github.sha }}. Bridge (omo-pip-mcp3.exe) is the MCP stdio server; host (omo-pip-keep.exe) is the always-on-top window; helper (omo-pip-uia.exe) runs inside the isolated child session; enabler (omo-pip-enable.exe) is a one-time admin tool that grants Windows child-session consent — the host launches it from its Enable button.")
+          $args = @($tag, '--title', "oh-my-computer-use $tag", '--notes', "Standalone binaries built from commit ${{ github.sha }}. Bridge (omo-pip-mcp3.exe) is the MCP stdio server; host (omo-pip-keep.exe) is the always-on-top window; helper (omo-pip-uia.exe) runs inside the isolated child session; enabler (omo-pip-enable.exe) is a one-time admin tool that grants Windows child-session consent — the host launches it from its Enable button; marker (omo-pip-marker.exe) is launched by the host and keeps autostart apps out of fresh child sessions.")
           if ('${{ inputs.prerelease }}' -eq 'true') { $args += '--prerelease' }
-          $args += @('dist\omo-pip-mcp3.exe', 'dist\omo-pip-keep.exe', 'dist\omo-pip-uia.exe', 'dist\omo-pip-enable.exe', 'dist\oh-my-computer-use-binaries.zip')
+          $args += @('dist\omo-pip-mcp3.exe', 'dist\omo-pip-keep.exe', 'dist\omo-pip-uia.exe', 'dist\omo-pip-enable.exe', 'dist\omo-pip-marker.exe', 'dist\oh-my-computer-use-binaries.zip')
           gh release create @args
