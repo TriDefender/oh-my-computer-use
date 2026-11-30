@@ -31,20 +31,20 @@ jobs:
             if (-not $hit) { throw "GAC lookup failed: $name" }
             $hit.FullName
           }
-          $common = '/nologo /warnaserror+ /nowarn:0649 /codepage:65001'
-          $ui = '/r:System.Web.Extensions.dll /r:System.Core.dll'
-          $winforms = '/r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Core.dll'
+          $common = @('/nologo', '/warnaserror+', '/nowarn:0649', '/codepage:65001')
+          $ui = @('/r:System.Web.Extensions.dll', '/r:System.Core.dll')
+          $winforms = @('/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Web.Extensions.dll', '/r:System.Core.dll')
           $hostSources = @('pip-host.cs','pip-ipc.cs','input-gate.cs','pip-drag.cs','pip-pointer.cs','pip-natural.cs','natural-input.cs','human-dispatch.cs','pip-human-host.cs','human-guard.cs','human-keyboard.cs','paced-typing.cs','grapheme-data.cs','session-identity.cs','mode-contract.cs')
           Set-Location omo-pip
 
-          & $csc $common $ui /out:..\dist\omo-pip-mcp3.exe pip-mcp.cs mode-contract.cs
+          & $csc @common @ui /out:..\dist\omo-pip-mcp3.exe pip-mcp.cs mode-contract.cs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          & $csc $common /target:winexe $winforms /out:..\dist\omo-pip-keep.exe ($hostSources -join ' ')
+          & $csc @common /target:winexe @winforms /out:..\dist\omo-pip-keep.exe @hostSources
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $gac = '/r:' + (Resolve-Gac 'UIAutomationClient') + ' /r:' + (Resolve-Gac 'UIAutomationTypes') + ' /r:' + (Resolve-Gac 'WindowsBase')
-          & $csc $common /main:PipUia /r:System.dll /r:System.Core.dll /r:System.Web.Extensions.dll /r:System.Drawing.dll $gac /out:..\dist\omo-pip-uia.exe pip-uia.cs session-identity.cs
+          $gac = @('/r:' + (Resolve-Gac 'UIAutomationClient'), '/r:' + (Resolve-Gac 'UIAutomationTypes'), '/r:' + (Resolve-Gac 'WindowsBase'))
+          & $csc @common /main:PipUia '/r:System.dll' @winforms @gac /out:..\dist\omo-pip-uia.exe pip-uia.cs session-identity.cs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           # Smoke: the bridge must list the 15 tools, including the newest ones.
