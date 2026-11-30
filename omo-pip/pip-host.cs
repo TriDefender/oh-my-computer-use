@@ -469,12 +469,32 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
             Thread.Sleep(300);
             try
             {
-                BeginInvoke((MethodInvoker)delegate { Close(); });
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    shuttingDown = true;
+                    try
+                    {
+                        // A connected mstscax can stall disposal indefinitely;
+                        // tell it to drop the session first so the close below
+                        // is trivial.
+                        Invoke(rdp.Ocx(), "Disconnect");
+                    }
+                    catch (Exception)
+                    {
+                    }
+                    Close();
+                });
             }
             catch (Exception)
             {
                 // No handle any more: the process exits on its own.
             }
+            // Watchdog: disposal of a connected RDP view has been observed to
+            // block the UI thread, which would leave a frozen window behind a
+            // dead bridge. The session stays logged on and the next cua_up
+            // reattaches, so a guaranteed exit here is strictly better.
+            Thread.Sleep(6000);
+            Environment.Exit(0);
         });
         closer.IsBackground = true;
         closer.Start();

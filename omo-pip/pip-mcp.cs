@@ -35,6 +35,8 @@ internal static class PipMcp
         return serializer;
     }
 
+    internal static bool StopHostOnEof;
+
     internal static int Main()
     {
         // One explicit test switch, --pipe:<guid>: an isolated pipe name for the
@@ -42,6 +44,7 @@ internal static class PipMcp
         // anything is opened, so a mistyped one can never reach a real host.
         // Without a switch the bridge talks to "omo-pip" as always.
         string[] args = Environment.GetCommandLineArgs();
+        bool testPipe = false;
         for (int i = 1; i < args.Length; i++)
         {
             if (!args[i].StartsWith("-", StringComparison.Ordinal))
@@ -55,11 +58,17 @@ internal static class PipMcp
                 && string.Equals(pipe.ToString("D"), args[i].Substring(7), StringComparison.OrdinalIgnoreCase))
             {
                 PipName = pipe.ToString("D");
+                testPipe = true;
                 continue;
             }
             Console.Error.WriteLine("unsupported argument; the only switch is --pipe:<guid>");
             return 2;
         }
+        // A production bridge exists to serve one harness over stdio. When that
+        // stdin hits end-of-input the harness is gone, and the pip window would
+        // otherwise outlive its only driver; the offline suites keep the old
+        // behavior via --pipe, where a host may outlive one bridge process.
+        StopHostOnEof = !testPipe;
         return Run(
             new StreamReader(Console.OpenStandardInput(), Encoding.UTF8),
             new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true });
@@ -77,7 +86,39 @@ internal static class PipMcp
             }
             Respond(writer, line);
         }
+        if (StopHostOnEof)
+        {
+            StopHostOnHarnessExit();
+        }
         return 0;
+    }
+
+    // stdin hit end-of-input: the harness that spawned this bridge is gone.
+    // Take the pip window down with it — the child session stays logged on,
+    // so the next cua_up reattaches to it instead of logging in again. Best
+    // effort and silent: there is no client left to answer to.
+    private static void StopHostOnHarnessExit()
+    {
+        try
+        {
+            Process host = RunningHost(HostExe());
+            if (host == null)
+            {
+                return;
+            }
+            try
+            {
+                Pipe("{\"cmd\":\"shutdown\"}");
+            }
+            catch (Exception)
+            {
+                // A host that is already gone needs no shutdown request.
+            }
+            host.WaitForExit(10000);
+        }
+        catch (Exception)
+        {
+        }
     }
 
     // One request line in, exactly one reply line out. Nothing here may throw.

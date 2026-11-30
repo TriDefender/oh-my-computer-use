@@ -60,7 +60,7 @@ A neon ghost arrow floats inside the window (cyan outline + glow), with a magent
 | Observe | `cua_status` `cua_windows` `cua_screenshot` `cua_window_shot` `cua_tree` | status / window list / full screenshot / per-window shot / UI tree |
 | Observe | `cua_element_at` `cua_wait_for` | element at point / condition wait (one call instead of polling) |
 | Input | `cua_click` `cua_move` `cua_type` `cua_key` `cua_scroll` `cua_drag` | click / move / type / key / scroll / drag (Fast or Human per action) |
-| Lifecycle | `cua_up` `cua_down` | start / stop the mini window (idempotent) |
+| Lifecycle | `cua_up` `cua_down` | start / stop the mini window (idempotent). When your harness exits, the window closes itself too — the child session stays signed in, so the next `cua_up` reattaches instead of logging in again |
 
 ## 🚀 Connect your agent
 

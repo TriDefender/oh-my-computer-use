@@ -60,7 +60,7 @@
 | 观察 | `cua_status` `cua_windows` `cua_screenshot` `cua_window_shot` `cua_tree` | 状态 / 窗口列表 / 整屏截图 / 单窗截图 / 控件树 |
 | 观察 | `cua_element_at` `cua_wait_for` | 点查控件 / 条件等待（一次调用，替代轮询） |
 | 输入 | `cua_click` `cua_move` `cua_type` `cua_key` `cua_scroll` `cua_drag` | 点击 / 移动 / 打字 / 按键 / 滚轮 / 拖拽（每动作可选 Fast 或 Human） |
-| 生命周期 | `cua_up` `cua_down` | 启动 / 停止小窗（幂等） |
+| 生命周期 | `cua_up` `cua_down` | 启动 / 停止小窗（幂等）。harness 退出时小窗自动随之关闭；子会话保持登录，下次 `cua_up` 直接回连 |
 
 ## 🚀 接入你的 Agent
 
