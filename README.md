@@ -1,10 +1,12 @@
 <div align="center">
 
-# omo-pip
+# oh-my-computer-use
 
 **给 AI Agent 一块属于它自己的 Windows 桌面——装在一个随时可见的小窗里。**
 
-观察它、指挥它、随时夺回控制权。
+一个 MCP 服务器。接入你的 Agent，它就获得 15 个工具：观察、点击、打字、等待条件出现——全部发生在小窗里的隔离沙箱会话中，**不碰你真实的桌面**。
+
+[下载](../../releases) · [接入你的 Agent](#-接入你的-agent) · [安全模型](#安全模型)
 
 </div>
 
@@ -12,11 +14,11 @@
 
 ## 这是什么
 
-omo-pip 是一个 Windows 桌面自动化框架，解决一个具体问题：
+**oh-my-computer-use**（内部组件名 omo-pip）解决一个具体问题：
 
 > 当你让 AI Agent 替你操作电脑时，它工作在一个你看不见、也随时可能失控的环境里。
 
-omo-pip 把一个**隔离的 Windows 子会话**装进一个 480×302 的置顶小窗。Agent 通过 MCP 协议获得 15 个工具：截图、读 UI 树、点查控件、等待条件出现、点击/打字/滚动/拖拽——全部发生在小窗里的沙箱会话中，**不碰你真实的桌面**。
+它把一个**隔离的 Windows 子会话**装进一个置顶小窗。Agent 通过 MCP 协议获得 15 个工具：截图、读 UI 树、点查控件、等待条件出现、点击/打字/滚动/拖拽——全部发生在小窗里的沙箱会话中。
 
 小窗顶栏有一个红色切断按钮。任何时候你觉得不对劲，按一下，鼠标键盘控制权立刻回到你手里。
 
@@ -47,7 +49,7 @@ omo-pip 把一个**隔离的 Windows 子会话**装进一个 480×302 的置顶�
 
 ### 🧭 指针标记——AI 在看哪里，一眼可知
 
-小窗内悬浮一枚霓虹幽灵箭头（青色描边 + 光晕），热点处的品红圆环持续脉冲——AI 控制期间它标记 Agent 的每一次移动；缩放小窗时它实时跟随内容区重新定位。点击穿透：它从不挡你的操作。
+小窗内悬浮一枚霓虹幽灵箭头（青色描边 + 光晕），热点处的品红圆环持续脉冲——Agent 的每一次移动都被标记；缩放小窗时它实时跟随内容区重新定位。点击穿透：它从不挡你的操作。
 
 ## 🧰 十五个 MCP 工具
 
@@ -57,6 +59,42 @@ omo-pip 把一个**隔离的 Windows 子会话**装进一个 480×302 的置顶�
 | 观察 | `cua_element_at` `cua_wait_for` | 点查控件 / 条件等待（一次调用，替代轮询） |
 | 输入 | `cua_click` `cua_move` `cua_type` `cua_key` `cua_scroll` `cua_drag` | 点击 / 移动 / 打字 / 按键 / 滚轮 / 拖拽（每动作可选 Fast 或 Human） |
 | 生命周期 | `cua_up` `cua_down` | 启动 / 停止小窗（幂等） |
+
+## 🚀 接入你的 Agent
+
+### 1. 下载三件套
+
+到 [Releases](../../releases) 下载最新构建：
+
+| 文件 | 角色 |
+|---|---|
+| `omo-pip-mcp3.exe` | **MCP 桥**——你的客户端要接的就是它（stdio） |
+| `omo-pip-keep.exe` | 小窗本体（RDP 视图 + 切断按钮 + 指针标记） |
+| `omo-pip-uia.exe` | 子会话内的 UIA 工人 |
+
+### 2. 部署
+
+把三件套放到一台 Windows 主机上，并准备一个可重连的子会话（RDP 会话）。首次进入小窗时如出现登录画面，在窗内登录即可。
+
+### 3. 注册 MCP 服务器
+
+在你的客户端（opencode / Claude Desktop / 任何支持 stdio MCP 的宿主）配置里加入：
+
+```json
+{
+  "mcpServers": {
+    "oh-my-computer-use": {
+      "command": "C:\\oh-my-computer-use\\omo-pip-mcp3.exe"
+    }
+  }
+}
+```
+
+### 4. 让 Agent 干活
+
+客户端重连后，Agent 会看到 15 个 `cua_*` 工具。让它 `cua_up` 启动小窗，然后：
+
+> 「截图看看桌面」→「等到记事本出现」→「在 (960,540) 点一下」
 
 ## 🏗 工作原理
 
@@ -72,7 +110,7 @@ omo-pip 把一个**隔离的 Windows 子会话**装进一个 480×302 的置顶�
 │  租约 · 模式    │                    │  切断按钮 · 标记│                    │  子会话守卫     │
 └─────────────────┘                    └─────────────────┘                    └─────────────────┘
                                               ▲
-                                    只在隔离的子会话（会话 6）里工作
+                                    只在隔离的子会话里工作
                                     主桌面永远不在它的射程内
 ```
 
@@ -82,36 +120,28 @@ omo-pip 把一个**隔离的 Windows 子会话**装进一个 480×302 的置顶�
 
 更完整的图文版见 [omo-pip/docs/architecture.svg](omo-pip/docs/architecture.svg)。
 
-## 🚀 快速开始
-
-> 前提：Windows 10/11 · .NET Framework 4.x（C#5 家法编译）· 一个可重连的子会话（如第二台显示器的 RDP 会话）
-
-```powershell
-# 1. 克隆
-git clone <repo-url> CUA; cd CUA
-
-# 2. 构建三件套（桥 / host / helper，构建于临时目录）
-
-# 3. 部署到子会话环境，接入你的 MCP 客户端（stdio）
-
-# 4. 启动小窗
-cua_up
-```
-
-连接成功后你的客户端会出现 15 个 `cua_*` 工具。试着让 Agent：
-
-> 「截图看看桌面」→「等到记事本出现」→「在 (960,540) 点一下」
-
 ## 🧪 测试
 
 开发过程中由一套内部边界测试网守护：每工具 schema 与字段白名单、MCP 桥边界与新旧 host 兼容、host 门控、指针几何、条件等待时序、发布 schema 对 jsonschema draft-7/2020-12 双档验证，另有 mutation 反证与子会话实机探针。测试工具未随本仓库发布。
 
+## 📦 从源码构建
+
+三个目标都是单文件 C# 编译（.NET Framework 4.x 的 `csc.exe`）：
+
+| 产物 | 源文件 |
+|---|---|
+| `omo-pip-mcp3.exe` | `pip-mcp.cs` + `mode-contract.cs` |
+| `omo-pip-keep.exe` | `pip-host.cs` 等 15 个源文件（winexe，引用 WinForms/Drawing） |
+| `omo-pip-uia.exe` | `pip-uia.cs` + `session-identity.cs`（引用 UIAutomationClient/Types + WindowsBase） |
+
+完整编译参数见 [`.github/workflows/release.yml`](.github/workflows/release.yml)——Releases 里的二进制就是这份 workflow 构建的。
+
 ## 📁 仓库布局
 
 ```
-omo-pip/       小窗控制系统：源码 + 全部 QA
+omo-pip/       小窗控制系统：源码 + 架构文档
 omo-vd-mcp/    虚拟桌面 MCP 集成基座（占位，实现经 worktree 落地）
-.omo/          Agent 规划与验证证据（计划、审计、探针日志）
+.github/       Release 工作流（手动触发，构建并发布三件套）
 ```
 
 ## 📄 License
