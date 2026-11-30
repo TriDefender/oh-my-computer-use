@@ -359,10 +359,6 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
             readyTimer.Stop();
             status.Text = "会话保持中  关闭窗口不会注销";
             ApplyShield();
-            BeginInvoke(new Action(delegate
-            {
-                QuietNewChildSession();
-            }));
         }
         catch (Exception ex)
         {
@@ -1449,46 +1445,6 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
     private static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint pid);
     [DllImport("kernel32.dll")]
     private static extern bool ProcessIdToSessionId(uint pid, out uint sid);
-
-    private static void QuietNewChildSession()
-    {
-        uint sid;
-        if (!WTSGetChildSessionId(out sid) || sid == 4294967295)
-        {
-            return;
-        }
-        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "omo-pip");
-        Directory.CreateDirectory(dir);
-        string path = Path.Combine(dir, "session-id.txt");
-        string previous = File.Exists(path) ? File.ReadAllText(path).Trim() : "";
-        if (previous == sid.ToString())
-        {
-            return;
-        }
-        string[] noise = new string[] { "Weixin", "WeChat", "WeChatAppEx", "DingTalk", "DingtalkLauncher", "Everything" };
-        foreach (Process process in Process.GetProcesses())
-        {
-            if ((uint)process.SessionId != sid)
-            {
-                continue;
-            }
-            for (int i = 0; i < noise.Length; i++)
-            {
-                if (string.Equals(process.ProcessName, noise[i], StringComparison.OrdinalIgnoreCase))
-                {
-                    try
-                    {
-                        process.Kill();
-                    }
-                    catch (Exception)
-                    {
-                    }
-                    break;
-                }
-            }
-        }
-        File.WriteAllText(path, sid.ToString());
-    }
 
     private bool HelperRunning()
     {

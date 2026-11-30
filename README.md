@@ -64,7 +64,7 @@ A neon ghost arrow floats inside the window (cyan outline + glow), with a magent
 
 ## 🚀 Connect your agent
 
-### 1. Download the three binaries
+### 1. Download the binaries
 
 Grab the latest build from [Releases](../../releases):
 
@@ -73,10 +73,11 @@ Grab the latest build from [Releases](../../releases):
 | `omo-pip-mcp3.exe` | **MCP bridge** — what your client connects to (stdio) |
 | `omo-pip-keep.exe` | the mini window itself (RDP view + kill switch + pointer marker) |
 | `omo-pip-uia.exe` | UIA worker inside the child session |
+| `omo-pip-enable.exe` | one-time enabler — grants Windows child-session consent (admin); the host's Enable button runs it |
 
 ### 2. Deploy
 
-Put the three exes on a Windows host; if the window shows a login screen on first entry, sign in inside the window.
+Put the four exes on a Windows host. First run: click **Enable** in the window and accept the UAC prompt (once), then **Connect**; if the window shows a login screen, sign in inside the window.
 
 ### 3. Register the MCP server (every harness differs — best to let your agent handle the config)
 
@@ -136,6 +137,7 @@ All three targets are single-command C# compiles (the .NET Framework 4.x `csc.ex
 | `omo-pip-mcp3.exe` | `pip-mcp.cs` + `mode-contract.cs` |
 | `omo-pip-keep.exe` | `pip-host.cs` and 15 source files in total (winexe, refs WinForms/Drawing) |
 | `omo-pip-uia.exe` | `pip-uia.cs` + `session-identity.cs` (refs UIAutomationClient/Types + WindowsBase) |
+| `omo-pip-enable.exe` | `enable-child.cs` (single file, no extra references) |
 
 Full compiler flags: [`.github/workflows/release.yml`](.github/workflows/release.yml) — the Release binaries are built by exactly that workflow.
 

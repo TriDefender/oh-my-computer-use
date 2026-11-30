@@ -64,7 +64,7 @@
 
 ## 🚀 接入你的 Agent
 
-### 1. 下载三件套
+### 1. 下载安装件
 
 到 [Releases](../../releases) 下载最新构建：
 
@@ -73,10 +73,11 @@
 | `omo-pip-mcp3.exe` | **MCP 桥**——你的客户端要接的就是它（stdio） |
 | `omo-pip-keep.exe` | 小窗本体（RDP 视图 + 切断按钮 + 指针标记） |
 | `omo-pip-uia.exe` | 子会话内的 UIA 工人 |
+| `omo-pip-enable.exe` | 一次性启用器——授予 Windows 子会话权限（管理员）；由小窗的"启用"按钮拉起 |
 
 ### 2. 部署
 
-把三件套放到一台 Windows 主机上，首次进入小窗时如出现登录画面，在窗内登录即可。
+把四个 exe 放到一台 Windows 主机上。首跑：在小窗里点**启用**并允许一次 UAC，再点**连接**；如出现登录画面，在窗内登录即可。
 
 ### 3. 注册 MCP 服务器（每个harness不一样，建议让你的agent自己处理配置）
 
@@ -135,6 +136,7 @@
 | `omo-pip-mcp3.exe` | `pip-mcp.cs` + `mode-contract.cs` |
 | `omo-pip-keep.exe` | `pip-host.cs` 等 15 个源文件（winexe，引用 WinForms/Drawing） |
 | `omo-pip-uia.exe` | `pip-uia.cs` + `session-identity.cs`（引用 UIAutomationClient/Types + WindowsBase） |
+| `omo-pip-enable.exe` | `enable-child.cs`（单文件，无额外引用） |
 
 完整编译参数见 [`.github/workflows/release.yml`](.github/workflows/release.yml)——Releases 里的二进制就是这份 workflow 构建的。
 
