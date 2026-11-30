@@ -282,6 +282,21 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
 
     private void OnConnect(object sender, EventArgs e)
     {
+        // Fresh-run machines can sit on this window for minutes before the
+        // first Connect (Enable first, UAC, then Connect) — longer than the
+        // marker helper's own run window — so respawn it per connect attempt
+        // unless it is already polling. Duplicate attempts are idempotent.
+        try
+        {
+            string markerExe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "omo-pip-marker.exe");
+            if (File.Exists(markerExe) && Process.GetProcessesByName("omo-pip-marker").Length == 0)
+            {
+                Process.Start(markerExe);
+            }
+        }
+        catch (Exception)
+        {
+        }
         if (!ChildSessionsEnabled())
         {
             status.Text = "子会话功能还没开。" + ReadChildStatus() + " 先点启用并允许 UAC。";
