@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1440" height="820" viewBox="0 0 1440 820" role="img" aria-labelledby="title desc">
-  <title id="title">omo-pip MCP 架构</title>
-  <desc id="desc">MCP 客户端通过 stdio 连接 omo-pip-mcp3.exe 桥；桥把工具调用经命名管道 omo-pip 交给 omo-pip-keep.exe 宿主；宿主通过 RDP ActiveX 向子会话注入 Fast 输入，Human 输入由节流与守卫引擎控制；子会话里的 omo-pip-uia.exe 助手负责截图、观察和相对鼠标移动。cua_up 和 cua_down 由桥本地开关宿主窗口。</desc>
+  <title id="title">omo-pip MCP architecture</title>
+  <desc id="desc">The MCP client connects to the omo-pip-mcp3.exe bridge over stdio; the bridge forwards tool calls over the named pipe omo-pip to the omo-pip-keep.exe host; the host injects Fast input into the child session through the RDP ActiveX, while Human input passes through the throttle and guard engine; the omo-pip-uia.exe helper inside the child session handles screenshots, observation, and relative mouse moves. cua_up and cua_down toggle the host window locally in the bridge.</desc>
   <style>
     text { font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif; fill: #1b1c18; }
     .mono { font-family: "Cascadia Mono", "Consolas", "SFMono-Regular", monospace; }
@@ -45,8 +45,8 @@
   </g>
   <text class="overline" x="96" y="42">OMO-PIP / MCP ARCHITECTURE</text>
 
-  <text class="h1" x="56" y="88">MCP 架构总览</text>
-  <text class="sub" x="56" y="112">工具调用从客户端出发，经桥的契约、宿主的输入闸，落到子会话的真实桌面。</text>
+  <text class="h1" x="56" y="88">MCP architecture at a glance</text>
+  <text class="sub" x="56" y="112">A tool call travels from the client through the bridge's contract and the host's input gate, landing on the child session's real desktop.</text>
 
   <g class="mono" text-anchor="end">
     <text x="1384" y="42" font-size="10.5" fill="#6a6c62">code · e0b84a2</text>
@@ -55,61 +55,61 @@
 
   <!-- lifecycle -->
   <path d="M486 180 V152 H834 V170" fill="none" stroke="#8a7a52" stroke-width="1.25" stroke-dasharray="4 3" marker-end="url(#ar-life)"/>
-  <text class="conn-label" x="660" y="144" text-anchor="middle" fill="#7c6d49">cua_up 启动 · cua_down 优雅关闭（桥本地处理）</text>
+  <text class="conn-label" x="660" y="144" text-anchor="middle" fill="#7c6d49">cua_up starts · cua_down closes gracefully (local to the bridge)</text>
 
   <!-- client -->
   <rect class="box" x="56" y="180" width="232" height="190" rx="10"/>
   <text class="overline" x="78" y="208">MCP CLIENT</text>
-  <text class="box-title" x="78" y="236">MCP 客户端</text>
-  <text class="box-role" x="78" y="256">OpenCode · 任意客户端</text>
+  <text class="box-title" x="78" y="236">MCP Client</text>
+  <text class="box-role" x="78" y="256">OpenCode · any MCP client</text>
   <line x1="78" y1="270" x2="266" y2="270" stroke="#e3e0d6"/>
   <text class="row-mono mono" x="78" y="294">stdio · JSON-RPC 2.0</text>
-  <text class="row" x="78" y="318">tools/list → <tspan class="mono">15</tspan> 个工具</text>
+  <text class="row" x="78" y="318">tools/list → <tspan class="mono">15</tspan> tools</text>
   <text class="row" x="78" y="342">tools/call → <tspan class="mono">cua_*</tspan></text>
 
   <!-- bridge -->
   <rect class="box" x="352" y="180" width="268" height="230" rx="10"/>
   <text class="overline" x="374" y="208">CONSOLE SESSION</text>
   <text class="box-title mono" x="374" y="236">omo-pip-mcp3.exe</text>
-  <text class="box-role" x="374" y="256">MCP 桥 · 协议边界</text>
+  <text class="box-role" x="374" y="256">MCP bridge · protocol boundary</text>
   <line x1="374" y1="270" x2="598" y2="270" stroke="#e3e0d6"/>
-  <text class="row" x="374" y="294">① <tspan class="mono">mode</tspan> 校验：fast / human，按次</text>
-  <text class="row" x="374" y="318">② 参数规范化 · 统一错误形状</text>
-  <text class="row" x="374" y="342">③ <tspan class="mono">cua_up</tspan> / <tspan class="mono">cua_down</tspan> 本地执行</text>
-  <text class="foot mono" x="374" y="382">\\.\pipe\omo-pip · 输入走 a1 信封</text>
-  <text class="foot" x="374" y="398">宿主不在 → <tspan class="mono">pip_down</tspan></text>
+  <text class="row" x="374" y="294">① <tspan class="mono">mode</tspan> check: fast / human per call</text>
+  <text class="row" x="374" y="318">② normalize args · unified errors</text>
+  <text class="row" x="374" y="342">③ <tspan class="mono">cua_up</tspan> / <tspan class="mono">cua_down</tspan> run locally</text>
+  <text class="foot mono" x="374" y="382">\\.\pipe\omo-pip · input in a1 envelope</text>
+  <text class="foot" x="374" y="398">no host → <tspan class="mono">pip_down</tspan></text>
 
   <!-- host -->
   <rect class="box" x="684" y="180" width="300" height="260" rx="10"/>
   <text class="overline" x="706" y="208">CONSOLE SESSION</text>
   <text class="box-title mono" x="706" y="236">omo-pip-keep.exe</text>
-  <text class="box-role" x="706" y="256">宿主窗口 · 输入闸</text>
+  <text class="box-role" x="706" y="256">host window · input gate</text>
   <line x1="706" y1="270" x2="962" y2="270" stroke="#e3e0d6"/>
-  <text class="row" x="706" y="294">RDP ActiveX · 子会话画面</text>
-  <text class="row" x="706" y="318"><tspan class="mono">lease</tspan> / <tspan class="mono">armed</tspan> / 一次一个输入</text>
+  <text class="row" x="706" y="294">RDP ActiveX · child-session view</text>
+  <text class="row" x="706" y="318"><tspan class="mono">lease</tspan> / <tspan class="mono">armed</tspan> / one input at a time</text>
   <text class="row" x="706" y="342" fill="#2e6b55">Fast → <tspan class="mono">IMsRdpInputSink</tspan></text>
-  <text class="row" x="706" y="366" fill="#a6552e">Human → 光标守卫 + 节流引擎</text>
-  <text class="foot" x="706" y="426">切断按钮 → <tspan class="mono">armed=false</tspan>，欠下的 up 统一释放</text>
+  <text class="row" x="706" y="366" fill="#a6552e">Human → cursor guard + throttle engine</text>
+  <text class="foot" x="706" y="426">kill switch → <tspan class="mono">armed=false</tspan> · owed ups released</text>
 
   <!-- child session -->
   <rect x="1048" y="180" width="336" height="360" rx="12" fill="#edebe3" stroke="#c7c3b6" stroke-dasharray="5 4"/>
   <text class="overline" x="1072" y="208" fill="#5f6158">SESSION 6 · RDP</text>
-  <text class="box-title" x="1072" y="236">子会话桌面</text>
-  <text class="box-role" x="1072" y="256" fill="#5f6158">真实光标 · 真实焦点 · 真实应用</text>
+  <text class="box-title" x="1072" y="236">Child-session desktop</text>
+  <text class="box-role" x="1072" y="256" fill="#5f6158">real cursor · real focus · real apps</text>
 
   <rect x="1072" y="278" width="288" height="54" rx="7" fill="#f7f6f1" stroke="#d9d5c8"/>
-  <text x="1216" y="301" text-anchor="middle" font-size="12.5" fill="#3f413a">DingTalk · 浏览器 · 目标应用</text>
-  <text x="1216" y="318" text-anchor="middle" font-size="10.5" fill="#6a6c62">被操作的应用窗口</text>
+  <text x="1216" y="301" text-anchor="middle" font-size="12.5" fill="#3f413a">DingTalk · browsers · target apps</text>
+  <text x="1216" y="318" text-anchor="middle" font-size="10.5" fill="#6a6c62">the windows being driven</text>
 
   <rect x="1072" y="360" width="288" height="146" rx="8" fill="#e9eef5" stroke="#c3cfdf"/>
   <text class="overline" x="1090" y="384" fill="#4d6788">CHILD HELPER</text>
   <text class="box-title mono" x="1090" y="408" font-size="14">omo-pip-uia.exe</text>
-  <text class="box-role" x="1090" y="426" fill="#55636f">子会话助手 · 观察与相对移动</text>
+  <text class="box-role" x="1090" y="426" fill="#55636f">child helper · observation and relative moves</text>
   <text class="row-mono mono" x="1090" y="452">shot · rect · tree · windows · element_at</text>
   <text class="row-mono mono" x="1090" y="472">cursor · relmove → SendInput</text>
   <text class="foot mono" x="1090" y="494" fill="#55636f">Scheduled Task RunEx(sid)</text>
 
-  <text class="foot" x="1072" y="528" fill="#5f6158">仅子会话 · 不碰控制台桌面</text>
+  <text class="foot" x="1072" y="528" fill="#5f6158">child session only · never the console desktop</text>
 
   <!-- connectors -->
   <line class="conn" x1="288" y1="280" x2="352" y2="280" marker-start="url(#ar2)" marker-end="url(#ar)"/>
@@ -118,11 +118,11 @@
 
   <line class="conn" x1="620" y1="280" x2="684" y2="280" marker-start="url(#ar2)" marker-end="url(#ar)"/>
   <text class="conn-label" x="652" y="266" text-anchor="middle">named pipe</text>
-  <text class="conn-label" x="652" y="296" text-anchor="middle">1 个输入</text>
+  <text class="conn-label" x="652" y="296" text-anchor="middle">one input</text>
 
   <line class="conn" x1="984" y1="250" x2="1044" y2="250" marker-start="url(#ar2)" marker-end="url(#ar)"/>
-  <text class="conn-label" x="1014" y="236" text-anchor="middle">RDP 画面</text>
-  <text class="conn-label" x="1014" y="266" text-anchor="middle">输入注入</text>
+  <text class="conn-label" x="1014" y="236" text-anchor="middle">RDP view</text>
+  <text class="conn-label" x="1014" y="266" text-anchor="middle">injection</text>
 
   <line x1="984" y1="400" x2="1066" y2="400" stroke="#35547c" stroke-width="1.25" stroke-dasharray="4 3" marker-start="url(#ar-helper)" marker-end="url(#ar-helper)"/>
   <text class="conn-label mono" x="1025" y="390" text-anchor="middle" fill="#35547c">uia pipe</text>
@@ -130,29 +130,29 @@
   <!-- route cards -->
   <rect class="box" x="56" y="584" width="424" height="156" rx="10"/>
   <circle cx="80" cy="610" r="4" fill="#2e6b55"/>
-  <text class="overline" x="92" y="614" fill="#2e6b55">FAST · 默认</text>
-  <text class="box-title" x="80" y="642" font-size="15">坐标直落</text>
+  <text class="overline" x="92" y="614" fill="#2e6b55">FAST · DEFAULT</text>
+  <text class="box-title" x="80" y="642" font-size="15">Coordinates land directly</text>
   <text class="row-mono mono muted" x="80" y="666">cua_click { x, y, lease }</text>
-  <text class="row muted" x="80" y="692">桥 → 宿主 → <tspan class="mono">IMsRdpInputSink</tspan>；</text>
-  <text class="row muted" x="80" y="712">一次 down + up，落在给定坐标。</text>
+  <text class="row muted" x="80" y="692">bridge → host → <tspan class="mono">IMsRdpInputSink</tspan>;</text>
+  <text class="row muted" x="80" y="712">one down + up, at the given coordinates.</text>
 
   <rect class="box" x="504" y="584" width="424" height="156" rx="10"/>
   <circle cx="528" cy="610" r="4" fill="#a6552e"/>
   <text class="overline" x="540" y="614" fill="#a6552e">HUMAN · mode:"human"</text>
-  <text class="box-title" x="528" y="642" font-size="15">从真实光标出发</text>
+  <text class="box-title" x="528" y="642" font-size="15">Starts from the real cursor</text>
   <text class="row-mono mono muted" x="528" y="666">cua_move { mode:"human", dx, dy }</text>
-  <text class="row muted" x="528" y="692">move / drag 相对移动（≤2 px 校验）；</text>
-  <text class="row muted" x="528" y="712">click / scroll 落在当前真实光标。切断即停。</text>
+  <text class="row muted" x="528" y="692">move / drag are relative (≤ 2 px verified);</text>
+  <text class="row muted" x="528" y="712">click / scroll act at the real cursor; kill switch halts.</text>
 
   <rect class="box" x="952" y="584" width="424" height="156" rx="10"/>
   <circle cx="976" cy="610" r="4" fill="#35547c"/>
   <text class="overline" x="988" y="614" fill="#35547c">BOUNDARY</text>
-  <text class="box-title" x="976" y="642" font-size="15">拒绝，而不是降级</text>
+  <text class="box-title" x="976" y="642" font-size="15">Refuse, don't degrade</text>
   <text class="row-mono mono muted" x="976" y="666">unsupported · incompatible_host</text>
-  <text class="row muted" x="976" y="692">旧宿主不认识 a1 信封就报错，绝不重试；</text>
-  <text class="row muted" x="976" y="712">第二个输入 → <tspan class="mono">input_busy</tspan>。</text>
+  <text class="row muted" x="976" y="692">an old host errors on the a1 envelope; no retry;</text>
+  <text class="row muted" x="976" y="712">a second input → <tspan class="mono">input_busy</tspan>.</text>
 
   <!-- footer -->
-  <text class="foot mono" x="56" y="786">E:\CUA\omo-pip · pip-mcp.cs / pip-host.cs / pip-uia.cs</text>
-  <text class="foot mono" x="1384" y="786" text-anchor="end">15 tools = 观察 7 + 输入 6 + 生命周期 2</text>
+  <text class="foot mono" x="56" y="786">omo-pip · pip-mcp.cs / pip-host.cs / pip-uia.cs</text>
+  <text class="foot mono" x="1384" y="786" text-anchor="end">15 tools = 7 observe + 6 input + 2 lifecycle</text>
 </svg>

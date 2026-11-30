@@ -2,83 +2,85 @@
 
 # oh-my-computer-use
 
-**给 AI Agent 一块属于它自己的 Windows 桌面——装在一个随时可见的小窗里。**
+**Give your AI agent a Windows desktop of its own — in an always-visible mini window.**
 
-一个 MCP 服务器。接入你的 Agent，它就获得 15 个工具：观察、点击、打字、等待条件出现——全部发生在小窗里的隔离沙箱会话中，**不碰你真实的桌面**。
+An MCP server. Plug it into your agent and it gains 15 tools: observe, click, type, wait for conditions — all inside an isolated sandbox session rendered in that window, **never touching your real desktop**.
 
-[下载](../../releases) · [接入你的 Agent](#-接入你的-agent) · [安全模型](#安全模型)
+[Download](../../releases) · [Connect your agent](#-connect-your-agent) · [Security model](#security-model)
+
+English · [简体中文](README.zh-CN.md)
 
 </div>
 
 ---
 
-## 这是什么
+## What is this
 
-**oh-my-computer-use**（内部组件名 omo-pip）解决一个具体问题：
+**oh-my-computer-use** (internally: omo-pip) solves a concrete problem:
 
-> 当你让 AI Agent 替你操作电脑时，它工作在一个你看不见、也随时可能失控的环境里，要么就是直接给你按个暂停 “Agent正在操作电脑，人类请靠边让开”。
+> When you let an AI agent drive your computer, it works somewhere you can't see and can't easily stop — or it just hits pause on you: "The agent is operating the computer, humans please step aside."
 
-它把一个**隔离的 Windows 子会话**装进一个置顶小窗。Agent 通过 MCP 协议获得 15 个工具：截图、读 UI 树、点查控件、等待条件出现、点击/打字/滚动/拖拽——全部发生在小窗里的沙箱会话中。
+It packs an **isolated Windows child session** into an always-on-top mini window. The agent gets 15 tools over MCP: screenshots, UI tree reads, element-at queries, condition waits, click/type/scroll/drag — all inside the sandboxed session shown in that window.
 
-小窗顶栏有一个红色切断按钮。任何时候你觉得不对劲，按一下，鼠标键盘控制权立刻回到你手里。
+The window's title bar has a red kill switch. The moment something feels wrong, press it and mouse/keyboard control returns to you instantly.
 
 <div align="center">
-<img src="omo-pip/docs/architecture.svg" alt="架构图" width="640">
+<img src="omo-pip/docs/architecture.svg" alt="Architecture diagram" width="640">
 </div>
 
-## ✨ 特性
+## ✨ Features
 
-### 👁 观察——让 Agent 看得见
+### 👁 Observe — give the agent eyes
 
-- **整屏 / 单窗口截图**，UI Automation 控件树一键展开
-- **`cua_element_at`**：这个像素上是什么控件？点查即答
-- **`cua_wait_for`**：等窗口出现、等文字渲染、等画面稳定——一次调用替代几十轮截图轮询，超时不是错误，会告诉你*为什么*没等到
+- **Full-screen / single-window screenshots**, plus one-shot UI Automation tree dumps
+- **`cua_element_at`**: what control sits on this pixel? One call answers
+- **`cua_wait_for`**: wait for a window to appear, text to render, the screen to settle — one call replaces dozens of screenshot polls, and a timeout is not an error: it tells you *why* nothing matched
 
-### 🖱 控制——两种手感，一个协议
+### 🖱 Control — two feels, one protocol
 
-- **Fast 模式**：程序化直发，坐标精确到像素，适合批量操作
-- **Human 模式**：相对移动 + 可中断的拟人节奏键入，每个字符都是真实击键——给需要"像人一样操作"的场景
-- 每个动作独立声明模式，同一次会话里可以混用
+- **Fast mode**: direct programmatic injection, pixel-exact coordinates, built for bulk work
+- **Human mode**: relative moves + interruptible human-paced typing, every character a real keystroke — for scenarios that need it to *feel* human
+- Every action declares its mode independently; mixing modes within one session is fine
 
-### 🛡 安全模型
+### 🛡 Security model
 
-- **租约 + 切断**：每个输入动作必须携带最新租约；切断后旧租约作废，陈旧命令被拒之门外
-- **子会话守卫**：helper 只在隔离会话里干活，在主桌面运行会直接拒绝
-- **Fail-closed**：版本不匹配的 host 收到看不懂的命令时回答错误，绝不猜测着执行
-- **每动作 Schema 校验**：越界坐标、错误类型、多余字段在进入系统前就被挡下
+- **Lease + kill switch**: every input action must carry the current lease; after a kill the old lease is void and stale commands are refused at the door
+- **Child-session guard**: the helper only works inside the isolated session; on the main desktop it refuses outright
+- **Fail-closed**: a version-mismatched host answers an unknown command with an error — it never guesses its way into executing one
+- **Per-action schema validation**: out-of-range coordinates, wrong types, extra fields are stopped before they enter the system
 
-### 🧭 指针标记——AI 在看哪里，一眼可知
+### 🧭 Pointer marker — see where the AI is looking
 
-小窗内悬浮一枚霓虹幽灵箭头（青色描边 + 光晕），热点处的品红圆环持续脉冲——Agent 的每一次移动都被标记；缩放小窗时它实时跟随内容区重新定位。点击穿透：它从不挡你的操作。
+A neon ghost arrow floats inside the window (cyan outline + glow), with a magenta ring pulsing at the hotspot — every agent move is marked; resizing the window re-positions it with the content area in real time. Click-through: it never blocks your own input.
 
-## 🧰 十五个 MCP 工具
+## 🧰 The fifteen MCP tools
 
-| 分组 | 工具 | 作用 |
+| Group | Tools | Purpose |
 |---|---|---|
-| 观察 | `cua_status` `cua_windows` `cua_screenshot` `cua_window_shot` `cua_tree` | 状态 / 窗口列表 / 整屏截图 / 单窗截图 / 控件树 |
-| 观察 | `cua_element_at` `cua_wait_for` | 点查控件 / 条件等待（一次调用，替代轮询） |
-| 输入 | `cua_click` `cua_move` `cua_type` `cua_key` `cua_scroll` `cua_drag` | 点击 / 移动 / 打字 / 按键 / 滚轮 / 拖拽（每动作可选 Fast 或 Human） |
-| 生命周期 | `cua_up` `cua_down` | 启动 / 停止小窗（幂等） |
+| Observe | `cua_status` `cua_windows` `cua_screenshot` `cua_window_shot` `cua_tree` | status / window list / full screenshot / per-window shot / UI tree |
+| Observe | `cua_element_at` `cua_wait_for` | element at point / condition wait (one call instead of polling) |
+| Input | `cua_click` `cua_move` `cua_type` `cua_key` `cua_scroll` `cua_drag` | click / move / type / key / scroll / drag (Fast or Human per action) |
+| Lifecycle | `cua_up` `cua_down` | start / stop the mini window (idempotent) |
 
-## 🚀 接入你的 Agent
+## 🚀 Connect your agent
 
-### 1. 下载三件套
+### 1. Download the three binaries
 
-到 [Releases](../../releases) 下载最新构建：
+Grab the latest build from [Releases](../../releases):
 
-| 文件 | 角色 |
+| File | Role |
 |---|---|
-| `omo-pip-mcp3.exe` | **MCP 桥**——你的客户端要接的就是它（stdio） |
-| `omo-pip-keep.exe` | 小窗本体（RDP 视图 + 切断按钮 + 指针标记） |
-| `omo-pip-uia.exe` | 子会话内的 UIA 工人 |
+| `omo-pip-mcp3.exe` | **MCP bridge** — what your client connects to (stdio) |
+| `omo-pip-keep.exe` | the mini window itself (RDP view + kill switch + pointer marker) |
+| `omo-pip-uia.exe` | UIA worker inside the child session |
 
-### 2. 部署
+### 2. Deploy
 
-把三件套放到一台 Windows 主机上，首次进入小窗时如出现登录画面，在窗内登录即可。
+Put the three exes on a Windows host; if the window shows a login screen on first entry, sign in inside the window.
 
-### 3. 注册 MCP 服务器（每个harness不一样，建议让你的agent自己处理配置）
+### 3. Register the MCP server (every harness differs — best to let your agent handle the config)
 
-在你的客户端（opencode / Claude Desktop / 任何支持 stdio MCP 的宿主）配置里加入：
+Add this to your client's config (opencode / Claude Desktop / any stdio MCP host):
 
 ```json
 {
@@ -90,58 +92,59 @@
 }
 ```
 
-### 4. 让 Agent 干活
+### 4. Put the agent to work
 
-客户端重连后，Agent 会看到 15 个 `cua_*` 工具。让它 `cua_up` 启动小窗，然后：
+After the client reconnects, the agent sees the 15 `cua_*` tools. Have it `cua_up` the window, then:
 
-> 「截图看看桌面」→「等到记事本出现」→「在 (960,540) 点一下」
+> "Take a screenshot of the desktop" → "wait until Notepad appears" → "click at (960, 540)"
 
-## 🏗 工作原理
+## 🏗 How it works
 
-三个进程，一条串行管道，职责互不越界：
+Three processes, one serial pipeline, strictly separated responsibilities:
 
 ```
-你的 MCP 客户端（opencode 等）
-   │ stdio · 15 工具 · JSON-RPC
+Your MCP client (opencode, etc.)
+   │ stdio · 15 tools · JSON-RPC
    ▼
 ┌─────────────────┐     named pipe     ┌─────────────────┐     named pipe     ┌─────────────────┐
-│  桥 omo-mcp3    │ ─────────────────▶ │  host 小窗      │ ─────────────────▶ │  helper         │
-│  校验 · 路由 ·  │                    │  RDP 视图 ·     │                    │  UIA 观察 ·     │
-│  租约 · 模式    │                    │  切断按钮 · 标记│                    │  子会话守卫     │
+│  bridge mcp3    │ ─────────────────▶ │  host window    │ ─────────────────▶ │  helper         │
+│  validate ·     │                    │  RDP view ·     │                    │  UIA observe ·  │
+│  route · lease  │                    │  kill · marker  │                    │  session guard  │
 └─────────────────┘                    └─────────────────┘                    └─────────────────┘
                                               ▲
-                                    只在隔离的子会话里工作
-                                    主桌面永远不在它的射程内
+                                 works only inside the isolated
+                                 child session — the main desktop
+                                 is forever out of its reach
 ```
 
-- **桥**（`omo-pip-mcp3.exe`）：MCP 边界。每个动作先过 schema 校验与模式路由，不认识的命令回答错误而不是猜
-- **host**（`omo-pip-keep.exe`）：置顶小窗本体。RDP 视图渲染子会话桌面，切断按钮、输入盾、指针标记都住在这里
-- **helper**（`omo-pip-uia.exe`）：只存在于子会话中的无状态工人，负责 UIA 观察与截图，带会话守卫
+- **Bridge** (`omo-pip-mcp3.exe`): the MCP boundary. Every action passes schema validation and mode routing first; an unrecognized command gets an error, never a guess
+- **Host** (`omo-pip-keep.exe`): the always-on-top mini window. Renders the child session's desktop via the RDP view; the kill switch, input shield and pointer marker all live here
+- **Helper** (`omo-pip-uia.exe`): a stateless worker that exists only inside the child session; handles UIA observation and screenshots, guarded by a session check
 
-更完整的图文版见 [omo-pip/docs/architecture.svg](omo-pip/docs/architecture.svg)。
+See [omo-pip/docs/architecture.svg](omo-pip/docs/architecture.svg) for the full illustrated version.
 
-## 🧪 测试
+## 🧪 Testing
 
-开发过程中由一套内部边界测试网守护：每工具 schema 与字段白名单、MCP 桥边界与新旧 host 兼容、host 门控、指针几何、条件等待时序、发布 schema 对 jsonschema draft-7/2020-12 双档验证，另有 mutation 反证与子会话实机探针。测试工具未随本仓库发布。
+Development is guarded by an internal boundary-test network: per-tool schemas and field whitelists, MCP bridge boundaries and old/new host compatibility, host gating, pointer geometry, condition-wait timing, published schemas validated against both jsonschema draft-7 and 2020-12, plus mutation checks and live child-session probes. The test tooling is not published with this repository.
 
-## 📦 从源码构建
+## 📦 Build from source
 
-三个目标都是单文件 C# 编译（.NET Framework 4.x 的 `csc.exe`）：
+All three targets are single-command C# compiles (the .NET Framework 4.x `csc.exe`):
 
-| 产物 | 源文件 |
+| Artifact | Sources |
 |---|---|
 | `omo-pip-mcp3.exe` | `pip-mcp.cs` + `mode-contract.cs` |
-| `omo-pip-keep.exe` | `pip-host.cs` 等 15 个源文件（winexe，引用 WinForms/Drawing） |
-| `omo-pip-uia.exe` | `pip-uia.cs` + `session-identity.cs`（引用 UIAutomationClient/Types + WindowsBase） |
+| `omo-pip-keep.exe` | `pip-host.cs` and 15 source files in total (winexe, refs WinForms/Drawing) |
+| `omo-pip-uia.exe` | `pip-uia.cs` + `session-identity.cs` (refs UIAutomationClient/Types + WindowsBase) |
 
-完整编译参数见 [`.github/workflows/release.yml`](.github/workflows/release.yml)——Releases 里的二进制就是这份 workflow 构建的。
+Full compiler flags: [`.github/workflows/release.yml`](.github/workflows/release.yml) — the Release binaries are built by exactly that workflow.
 
-## 📁 仓库布局
+## 📁 Repository layout
 
 ```
-omo-pip/       小窗控制系统：源码 + 架构文档
-omo-vd-mcp/    虚拟桌面 MCP 集成基座（占位，实现经 worktree 落地）
-.github/       Release 工作流（手动触发，构建并发布三件套）
+omo-pip/       the mini-window control system: sources + architecture docs
+omo-vd-mcp/    virtual-desktop MCP integration base (placeholder; implementation lives in a worktree)
+.github/       release workflow (manual dispatch; builds and publishes the three binaries)
 ```
 
 ## 📄 License
