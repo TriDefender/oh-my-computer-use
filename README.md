@@ -116,4 +116,4 @@ omo-vd-mcp/    虚拟桌面 MCP 集成基座（占位，实现经 worktree 落�
 
 ## 📄 License
 
-尚未指定。发布前需要确定（MIT / Apache-2.0 都是常见选择）。
+[MIT](LICENSE)
