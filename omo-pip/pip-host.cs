@@ -744,11 +744,36 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
             armed && connected ? gate.Lease : null, cursor));
     }
 
-    // Pipe worker. Fast typing: the lease is re-checked before every unit.
+    // Pipe worker. Fast typing. Pure ASCII goes out as unicode key events one
+    // code unit per beat. Anything non-ASCII goes through the child clipboard
+    // instead: some targets (WeChat's rich edit) deterministically replace an
+    // injected character that follows a full-width punctuation with a copy of
+    // that punctuation (，这 arrives as ，,), and neither pacing nor the IME
+    // mode changes it, while a paste is exact everywhere.
     private string FastTypeOnWorker(Dictionary<string, object> request)
     {
         string text = PipJson.String(request, "text", "");
         string lease = PipJson.String(request, "lease", "");
+        if (HasNonAscii(text))
+        {
+            return PasteText(text, lease);
+        }
+        return KeystrokeType(text, lease);
+    }
+
+    private static bool HasNonAscii(string text)
+    {
+        for (int i = 0; i < text.Length; i++)
+        {
+            if (text[i] > 0x7F) return true;
+        }
+        return false;
+    }
+
+    // The keystroke route: one unicode key event pair per code unit, 12 ms
+    // apart, the lease re-checked before every unit on the UI thread.
+    private string KeystrokeType(string text, string lease)
+    {
         int offset = 0;
         do
         {
@@ -766,6 +791,43 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
             if (offset < text.Length) Thread.Sleep(12);
         } while (offset < text.Length);
         return PipJson.Ok(new Dictionary<string, object> { { "length", text.Length } });
+    }
+
+    // The clipboard route: the helper (inside the child session) sets the
+    // child clipboard and acknowledges, and only then Ctrl+V goes out on the
+    // same lease-checked UI path as the fast keys. The host clipboard is
+    // never touched, and the acknowledgement removes the redirect race: a
+    // paste can only start after the child clipboard holds this text. With
+    // no helper the request falls back to the keystroke route - the old
+    // behavior is better than a dead end.
+    private string PasteText(string text, string lease)
+    {
+        Dictionary<string, object> clip = new Dictionary<string, object>();
+        clip["cmd"] = "clip";
+        clip["text"] = text;
+        string reply = AskHelper(PipJson.Of(clip), 8000, true, false);
+        Dictionary<string, object> parsed = ParseReply(reply);
+        if (parsed == null || !IsTrue(parsed, "ok"))
+        {
+            return KeystrokeType(text, lease);
+        }
+        string denied = (string)Invoke(new Func<string>(delegate
+        {
+            string problem = RejectInput(lease);
+            if (problem == null)
+            {
+                SendScan(0x11, true); // Ctrl down
+                SendScan(0x56, true); // V down
+                SendScan(0x56, false);
+                SendScan(0x11, false);
+            }
+            return problem;
+        }));
+        if (denied != null) return denied;
+        Dictionary<string, object> result = new Dictionary<string, object>();
+        result["length"] = text.Length;
+        result["via"] = "clipboard";
+        return PipJson.Ok(result);
     }
 
     internal void SetStatus(string text)

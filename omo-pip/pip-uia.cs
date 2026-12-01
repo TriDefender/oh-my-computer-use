@@ -280,6 +280,17 @@ internal static class PipUia
                 }
                 return Ok(RelMove(cmd));
             }
+            if (name == "clip")
+            {
+                // Sets this child session's clipboard so the host can paste
+                // non-ASCII text; guarded like the other child-session commands.
+                string guard = ChildSessionGuard(cmd);
+                if (guard != null)
+                {
+                    return Fail("not_child_session", guard);
+                }
+                return Ok(ClipSet(Str(cmd, "text")));
+            }
             return Fail("unknown_cmd", name);
         }
         catch (Exception ex)
@@ -335,6 +346,89 @@ internal static class PipUia
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool PeekNamedPipe(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, IntPtr buffer, uint length, IntPtr read, out uint available, IntPtr left);
+
+    // ---- child clipboard ---------------------------------------------------------
+
+    private const uint ClipUnicodeFormat = 13; // CF_UNICODETEXT
+    private const uint ClipMoveable = 0x0002;  // GMEM_MOVEABLE
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool OpenClipboard(IntPtr window);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseClipboard();
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool EmptyClipboard();
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SetClipboardData(uint format, IntPtr data);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GlobalLock(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GlobalUnlock(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GlobalFree(IntPtr handle);
+
+    // Sets this session's clipboard to exactly `text` and answers only once it
+    // is in place, so a paste the host sends next can never race an older
+    // clipboard. The clipboard is briefly contended by design, so the open is
+    // retried inside a small budget instead of failing on the first refusal.
+    private static Dictionary<string, object> ClipSet(string text)
+    {
+        if (text.Length == 0)
+        {
+            throw new InvalidOperationException("empty text");
+        }
+        byte[] bytes = Encoding.Unicode.GetBytes(text);
+        IntPtr allocated = GlobalAlloc(ClipMoveable, (UIntPtr)(bytes.Length + 2));
+        if (allocated == IntPtr.Zero)
+        {
+            throw new InvalidOperationException("GlobalAlloc failed: " + Marshal.GetLastWin32Error());
+        }
+        IntPtr view = GlobalLock(allocated);
+        if (view == IntPtr.Zero)
+        {
+            GlobalFree(allocated);
+            throw new InvalidOperationException("GlobalLock failed: " + Marshal.GetLastWin32Error());
+        }
+        try
+        {
+            Marshal.Copy(bytes, 0, view, bytes.Length);
+            Marshal.WriteInt16(view, bytes.Length, 0);
+        }
+        finally
+        {
+            GlobalUnlock(allocated);
+        }
+        bool opened = false;
+        for (int attempt = 0; attempt < 20 && !opened; attempt++)
+        {
+            opened = OpenClipboard(IntPtr.Zero);
+            if (!opened) Thread.Sleep(25);
+        }
+        if (!opened)
+        {
+            GlobalFree(allocated);
+            throw new InvalidOperationException("OpenClipboard failed: " + Marshal.GetLastWin32Error());
+        }
+        try
+        {
+            EmptyClipboard();
+            if (SetClipboardData(ClipUnicodeFormat, allocated) == IntPtr.Zero)
+            {
+                throw new InvalidOperationException("SetClipboardData failed: " + Marshal.GetLastWin32Error());
+            }
+            allocated = IntPtr.Zero; // the clipboard owns the memory now
+        }
+        finally
+        {
+            CloseClipboard();
+            if (allocated != IntPtr.Zero) GlobalFree(allocated);
+        }
+        Dictionary<string, object> result = new Dictionary<string, object>();
+        result["length"] = text.Length;
+        return result;
+    }
 
     // True when the host went away or signalled on the pipe: stop moving.
     private static bool ClientGone()

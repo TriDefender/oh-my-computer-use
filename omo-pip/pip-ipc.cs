@@ -153,6 +153,11 @@ internal static class PipJson
         return map;
     }
 
+    internal static string Of(Dictionary<string, object> map)
+    {
+        return Serializer.Serialize(map);
+    }
+
     internal static string String(Dictionary<string, object> map, string key, string fallback)
     {
         object value;
