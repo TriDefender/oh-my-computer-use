@@ -122,11 +122,18 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
     private readonly InputShield shield = new InputShield();
     private readonly RdpAx rdp;
     private readonly Label status;
-    private readonly TextBox password;
     private readonly Button enableButton;
     private readonly Button connectButton;
     private readonly Button killButton;
+    private readonly Button loginButton;
     private readonly Panel chrome;
+    // The host's own sign-in prompt. Windows' logon UI inside the RDP view is
+    // a native control the agent can neither see nor drive, so the person
+    // signs in here instead; see AuthPopup and StartConnect(password).
+    private AuthPopup authPopup;
+    private System.Windows.Forms.Timer authTimer;
+    private bool authDeclined;
+    private bool authSubmitted;
     private bool connected;
     // Set by the shutdown command: the close that follows is a stop request
     // from cua_down, not a user click on the title bar (which only hides).
@@ -151,8 +158,6 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         Location = new Point(area.Right - Width - 16, area.Bottom - Height - 16);
 
         enableButton = new Button();
-        password = new TextBox();
-        password.UseSystemPasswordChar = true;
         connectButton = new Button();
         connectButton.Click += OnConnect;
 
@@ -181,8 +186,23 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         killButton.FlatAppearance.BorderSize = 0;
         killButton.Click += OnKill;
 
+        // Shown only while the child session has not finished signing in. A
+        // person can reopen the prompt from here after cancelling it.
+        loginButton = new Button();
+        loginButton.AccessibleName = "Sign in to the child session";
+        loginButton.Text = "登录";
+        loginButton.Dock = DockStyle.Right;
+        loginButton.Width = 52;
+        loginButton.FlatStyle = FlatStyle.Flat;
+        loginButton.ForeColor = Color.White;
+        loginButton.BackColor = Color.FromArgb(58, 110, 210);
+        loginButton.FlatAppearance.BorderSize = 0;
+        loginButton.Visible = false;
+        loginButton.Click += delegate { ShowAuthPopup(authSubmitted ? "重新输入 Windows 密码。" : null); };
+
         chrome.Controls.Add(status);
         chrome.Controls.Add(CreateModeIndicator());
+        chrome.Controls.Add(loginButton);
         chrome.Controls.Add(killButton);
 
         rdp = new RdpAx();
@@ -304,47 +324,72 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         }
         try
         {
-            object ocx = rdp.Ocx();
-            Set(ocx, "Server", "localhost");
-            Set(ocx, "UserName", Environment.UserName);
-            desktopWidth = 1920;
-            desktopHeight = 1080;
-            Set(ocx, "DesktopWidth", desktopWidth);
-            Set(ocx, "DesktopHeight", desktopHeight);
-            object advanced = Get(ocx, "AdvancedSettings7");
-            if (advanced == null)
-            {
-                advanced = Get(ocx, "AdvancedSettings2");
-            }
-            if (advanced != null)
-            {
-                Set(advanced, "SmartSizing", true);
-                Set(advanced, "EnableCredSspSupport", true);
-                TrySet(advanced, "allowBackgroundInput", 1);
-                if (password.Text.Length > 0)
-                {
-                    Set(advanced, "ClearTextPassword", password.Text);
-                }
-            }
-            object basic = Get(ocx, "AdvancedSettings");
-            if (basic != null)
-            {
-                TrySet(basic, "allowBackgroundInput", 1);
-            }
-            IMsRdpExtendedSettings ext = (IMsRdpExtendedSettings)ocx;
-            object child = true;
-            ext.put_Property("ConnectToChildSession", ref child);
-            object readBack;
-            ext.get_Property("ConnectToChildSession", out readBack);
-            Invoke(ocx, "Connect");
-            connected = false;
-            status.Text = "正在连接子会话，ConnectToChildSession=" + readBack + "。登录完成前不接受输入。";
-            BeginReadyPoll();
+            StartConnect(null);
         }
         catch (Exception ex)
         {
             status.Text = "连接失败: " + ex.GetBaseException().Message;
         }
+    }
+
+    // Sets every connection property, then asks the control to connect.
+    // A non-null password goes into ClearTextPassword for this attempt only:
+    // the logon step needs it when the child session cannot reuse the current
+    // token. Both paths are otherwise identical, so a retry after the person
+    // signs in never drifts from the first attempt.
+    private void StartConnect(string password)
+    {
+        object ocx = rdp.Ocx();
+        Set(ocx, "Server", "localhost");
+        Set(ocx, "UserName", Environment.UserName);
+        desktopWidth = 1920;
+        desktopHeight = 1080;
+        Set(ocx, "DesktopWidth", desktopWidth);
+        Set(ocx, "DesktopHeight", desktopHeight);
+        object advanced = Get(ocx, "AdvancedSettings7");
+        if (advanced == null)
+        {
+            advanced = Get(ocx, "AdvancedSettings2");
+        }
+        if (advanced != null)
+        {
+            Set(advanced, "SmartSizing", true);
+            Set(advanced, "EnableCredSspSupport", true);
+            TrySet(advanced, "allowBackgroundInput", 1);
+            if (!string.IsNullOrEmpty(password))
+            {
+                Set(advanced, "ClearTextPassword", password);
+            }
+        }
+        object basic = Get(ocx, "AdvancedSettings");
+        if (basic != null)
+        {
+            TrySet(basic, "allowBackgroundInput", 1);
+        }
+        IMsRdpExtendedSettings ext = (IMsRdpExtendedSettings)ocx;
+        object child = true;
+        ext.put_Property("ConnectToChildSession", ref child);
+        object readBack;
+        ext.get_Property("ConnectToChildSession", out readBack);
+        // A retry must drop the attempt that is still waiting at the logon
+        // step: Connect on a control that is already connecting is a no-op,
+        // and the new password would never be read.
+        if (password != null)
+        {
+            try
+            {
+                Invoke(ocx, "Disconnect");
+            }
+            catch (Exception)
+            {
+            }
+        }
+        Invoke(ocx, "Connect");
+        connected = false;
+        loginButton.Visible = true;
+        status.Text = "正在连接子会话，ConnectToChildSession=" + readBack + "。登录完成前不接受输入。";
+        BeginReadyPoll();
+        BeginAuthTimeout();
     }
 
     private System.Windows.Forms.Timer readyTimer;
@@ -379,8 +424,25 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
             {
                 return;
             }
+            // The RDP link being up is not the same as the child desktop being
+            // usable: a session sitting at its Windows logon step is linked
+            // and accepts input, but its UI is a native credential screen the
+            // agent can neither read nor drive. WTS knows whether anybody has
+            // signed in; that is the readiness line.
+            if (!ChildSignedIn())
+            {
+                return;
+            }
             connected = true;
             readyTimer.Stop();
+            // A finished sign-in ends the whole auth episode: a later drop
+            // may prompt again, and no old refusal is remembered.
+            if (authPopup != null && !authPopup.IsDisposed) authPopup.Close();
+            authPopup = null;
+            if (authTimer != null) authTimer.Stop();
+            authDeclined = false;
+            authSubmitted = false;
+            loginButton.Visible = false;
             status.Text = "会话保持中  关闭窗口不会注销";
             ApplyShield();
         }
@@ -390,14 +452,119 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         }
     }
 
+    // ---- sign-in prompt ----------------------------------------------------------
+    //
+    // The child session's logon step is the one place the agent must not go:
+    // it is a native Windows credential UI, invisible to UIA and unsafe to
+    // drive. The host waits eight seconds for an automatic sign-in; if the
+    // session is still not usable, it asks the person in its own window and
+    // hands the answer to the RDP client's ClearTextPassword.
+    //
+    // The password is never written anywhere: the text box is cleared as the
+    // dialog closes, the string lives only until the client has copied it,
+    // and nothing here is logged.
+
+    private const int AuthPromptDelayMs = 8000;
+
+    private void BeginAuthTimeout()
+    {
+        if (authTimer == null)
+        {
+            authTimer = new System.Windows.Forms.Timer();
+            authTimer.Interval = AuthPromptDelayMs;
+            authTimer.Tick += OnAuthTimeout;
+        }
+        authTimer.Stop();
+        authTimer.Start();
+    }
+
+    private void OnAuthTimeout(object sender, EventArgs e)
+    {
+        authTimer.Stop();
+        if (connected || authDeclined) return;
+        ShowAuthPopup(authSubmitted ? "上次登录未完成，请重新输入密码。" : null);
+    }
+
+    // UI thread. One prompt at a time; calling again brings the open one to
+    // the front. Guarded for the test seam and for a form without a handle.
+    private void ShowAuthPopup(string problem)
+    {
+        if (seamUi != null || IsDisposed || !IsHandleCreated) return;
+        if (authPopup != null && !authPopup.IsDisposed)
+        {
+            authPopup.Activate();
+            return;
+        }
+        AuthPopup popup = new AuthPopup(Environment.UserName, problem, OnAuthPassword, OnAuthCancelled);
+        if (!Visible) popup.StartPosition = FormStartPosition.CenterScreen;
+        authPopup = popup;
+        status.Text = "等待登录  请在弹窗输入密码";
+        popup.Show(this);
+    }
+
+    private void OnAuthPassword(string password)
+    {
+        authPopup = null;
+        authSubmitted = true;
+        try
+        {
+            StartConnect(password);
+            status.Text = "正在用密码登录子会话…";
+        }
+        catch (Exception ex)
+        {
+            status.Text = "登录失败: " + ex.GetBaseException().Message;
+        }
+    }
+
+    private void OnAuthCancelled()
+    {
+        authPopup = null;
+        authDeclined = true;
+        SetStatus("已取消登录，子会话仍未连接");
+    }
+
     [DllImport("wtsapi32.dll", SetLastError = true)]
     private static extern bool WTSGetChildSessionId(out uint sessionId);
 
-    [DllImport("wtsapi32.dll", SetLastError = true)]
+    [DllImport("wtsapi32.dll", EntryPoint = "WTSQuerySessionInformationW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool WTSQuerySessionInformation(IntPtr server, uint sessionId, int infoClass, out IntPtr buffer, out uint bytes);
 
     [DllImport("wtsapi32.dll")]
     private static extern void WTSFreeMemory(IntPtr memory);
+
+    // WTS_INFO_CLASS.WTSUserName: the account signed in to a session. Empty
+    // while the session is still at its logon step.
+    private const int WtsUserName = 5;
+
+    // True when the child session reports a signed-in user, or when that
+    // cannot be read (an unreadable name is not proof of a logon screen, and
+    // the RDP-side probe has already passed). WTSUserName is the one signal
+    // that separates "linked to a logon screen" from "usable desktop".
+    private bool ChildSignedIn()
+    {
+        uint session;
+        if (!WTSGetChildSessionId(out session) || session == 0 || session == uint.MaxValue
+            || session == (uint)Process.GetCurrentProcess().SessionId)
+        {
+            return ChildLogin.SignedIn(false, null, false);
+        }
+        IntPtr buffer;
+        uint bytes;
+        if (!WTSQuerySessionInformation(IntPtr.Zero, session, WtsUserName, out buffer, out bytes) || buffer == IntPtr.Zero)
+        {
+            return ChildLogin.SignedIn(false, null, false);
+        }
+        try
+        {
+            string user = bytes >= 2 ? Marshal.PtrToStringUni(buffer) : "";
+            return ChildLogin.SignedIn(true, user, string.IsNullOrEmpty(user) && HelperRunning());
+        }
+        finally
+        {
+            WTSFreeMemory(buffer);
+        }
+    }
 
     private static bool ChildSessionsEnabled()
     {
@@ -571,7 +738,7 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
                         if (denied != null) return denied;
                         if (!connected)
                         {
-                            return PipJson.Fail("not_connected", "Child session is not logged in yet.");
+                            return NotConnectedReply("Child session is not logged in yet.");
                         }
                         if (route == HostRoute.FastMove)
                         {
@@ -594,13 +761,13 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
                 case HostRoute.Observe:
                     if (!connected && name != "windows" && name != "tree")
                     {
-                        return PipJson.Fail("not_connected", "Child session is not logged in yet.");
+                        return NotConnectedReply("Child session is not logged in yet.");
                     }
                     return AskHelper(line);
                 case HostRoute.Deferred:
                     if (!connected)
                     {
-                        return PipJson.Fail("not_connected", "Child session is not logged in yet.");
+                        return NotConnectedReply("Child session is not logged in yet.");
                     }
                     return AskHelper(name == "window_shot" ? line.Replace("\"cmd\":\"window_shot\"", "\"cmd\":\"shot\"") : line);
             }
@@ -642,7 +809,12 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
             refused = OnUi(delegate
             {
                 string invalid = RejectCode(lease);
-                if (invalid != null) return PipJson.Fail(invalid, StopCodes.Message(invalid));
+                if (invalid != null)
+                {
+                    return invalid == StopCodes.NotConnected
+                        ? NotConnectedReply(StopCodes.Message(invalid))
+                        : PipJson.Fail(invalid, StopCodes.Message(invalid));
+                }
                 Dictionary<string, object> report = CleanupOwed(CleanupAuthority.Request);
                 if (report != null) admissionCleanup = report;
                 return InputStuck() ? PipJson.Fail(StopCodes.InputStuck, StopCodes.Message(StopCodes.InputStuck)) : null;
@@ -699,7 +871,7 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
     string IHostCommandTarget.Observe(string line)
     {
         if (!OnUi(delegate { return connected; }))
-            return PipJson.Fail("not_connected", "Child session is not connected.");
+            return NotConnectedReply("Child session is not connected.");
         return AskHelper(line);
     }
 
@@ -895,7 +1067,19 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
     private string RejectInput(string lease)
     {
         string code = RejectCode(lease);
-        return code == null ? null : PipJson.Fail(code, StopCodes.Message(code));
+        if (code == null) return null;
+        if (code == StopCodes.NotConnected) return NotConnectedReply(StopCodes.Message(code));
+        return PipJson.Fail(code, StopCodes.Message(code));
+    }
+
+    // UI thread (and the pure Observe reply). One refusal for "the child is
+    // not signed in yet". The code stays not_connected for every existing
+    // caller; `reason` names what has to happen before anything can work:
+    // wait_auth_login — a person enters the Windows password in the host's
+    // login prompt, then the caller retries.
+    private string NotConnectedReply(string message)
+    {
+        return PipJson.FailReason(StopCodes.NotConnected, message, "wait_auth_login");
     }
 
     private void SendText(string text)
@@ -1817,6 +2001,10 @@ internal static class HostStatus
         info["armed"] = armed;
         info["lease"] = lease;
         info["input"] = "IMsRdpInputSink";
+        // One reason for every not-connected status: the child session is at
+        // its sign-in step. A person has to enter the Windows password in the
+        // host's login prompt; retry once it is done. Null when connected.
+        info["reason"] = connected ? null : "wait_auth_login";
         // Kept for compatibility. There is no global input mode any more: mode
         // is chosen per action and sent with every input call.
         info["humanInput"] = false;
@@ -1848,4 +2036,192 @@ internal static class HostStatus
         point["y"] = y;
         return point;
     }
+}
+
+// The one rule that decides whether a linked child session is past its logon
+// step. Pure, so qa/host-boundary-test.cs can table-test it without a session:
+// an unreadable user name is unknown, never proof of a logon screen; an empty
+// one is, unless a helper already runs inside that session.
+internal static class ChildLogin
+{
+    internal static bool SignedIn(bool userKnown, string user, bool helperRunning)
+    {
+        if (!userKnown || user == null) return true;
+        return user.Length > 0 || helperRunning;
+    }
+}
+
+// The host's own sign-in prompt for the child session.
+//
+// Why not the Windows logon UI inside the RDP view: it is a native credential
+// control. UI Automation cannot read it, synthesized input is not a reliable
+// way to fill it, and a password should never travel through the agent's tool
+// calls at all. So the person types it here, in a normal WinForms window, and
+// the host hands it straight to the RDP client's ClearTextPassword.
+//
+// The value is not stored: the text box is cleared before the dialog closes,
+// the callback receives the string once, and PipForm drops it as soon as the
+// client has copied it. Nothing is logged.
+internal sealed class AuthPopup : Form
+{
+    private readonly TextBox input;
+    private readonly Label error;
+    private readonly Action<string> accepted;
+    private readonly Action declined;
+    private bool decided;
+
+    internal AuthPopup(string user, string problem, Action<string> accepted, Action declined)
+    {
+        this.accepted = accepted;
+        this.declined = declined;
+
+        Text = "登录子会话";
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.CenterParent;
+        TopMost = true;
+        ShowInTaskbar = false;
+        BackColor = Color.FromArgb(24, 24, 27);
+        ClientSize = new Size(384, 216);
+        KeyPreview = true;
+
+        Label title = new Label();
+        title.Text = "登录子会话";
+        title.Font = new Font("Segoe UI", 11F, FontStyle.Bold);
+        title.ForeColor = Color.FromArgb(240, 240, 240);
+        title.SetBounds(20, 16, 344, 26);
+
+        Label who = new Label();
+        who.Text = "Windows 账户 " + user;
+        who.ForeColor = Color.FromArgb(165, 165, 172);
+        who.SetBounds(20, 44, 344, 20);
+
+        Label hint = new Label();
+        hint.Text = "密码只用于本机子会话登录，不保存。";
+        hint.ForeColor = Color.FromArgb(128, 128, 136);
+        hint.SetBounds(20, 64, 344, 20);
+
+        input = new TextBox();
+        input.UseSystemPasswordChar = true;
+        input.AccessibleName = "Windows password";
+        input.AccessibleDescription = "Used once for this child session sign-in. Cleared when the dialog closes and never stored.";
+        input.BorderStyle = BorderStyle.FixedSingle;
+        input.BackColor = Color.FromArgb(38, 38, 43);
+        input.ForeColor = Color.White;
+        input.Font = new Font("Segoe UI", 11F);
+        input.SetBounds(20, 92, 344, 28);
+
+        error = new Label();
+        error.Text = problem == null ? "" : problem;
+        error.ForeColor = Color.FromArgb(240, 112, 102);
+        error.SetBounds(20, 126, 344, 20);
+
+        Button cancel = new Button();
+        cancel.Text = "取消";
+        cancel.FlatStyle = FlatStyle.Flat;
+        cancel.FlatAppearance.BorderColor = Color.FromArgb(72, 72, 80);
+        cancel.BackColor = Color.FromArgb(40, 40, 45);
+        cancel.ForeColor = Color.FromArgb(224, 224, 228);
+        cancel.SetBounds(196, 158, 80, 34);
+        cancel.Click += OnCancel;
+
+        Button submit = new Button();
+        submit.Text = "登录";
+        submit.FlatStyle = FlatStyle.Flat;
+        submit.FlatAppearance.BorderSize = 0;
+        submit.BackColor = Color.FromArgb(58, 110, 210);
+        submit.ForeColor = Color.White;
+        submit.SetBounds(284, 158, 80, 34);
+        submit.Click += OnSubmit;
+
+        Controls.Add(title);
+        Controls.Add(who);
+        Controls.Add(hint);
+        Controls.Add(input);
+        Controls.Add(error);
+        Controls.Add(cancel);
+        Controls.Add(submit);
+
+        // The window has no title bar, so its body drags it.
+        MouseDown += OnDrag;
+        title.MouseDown += OnDrag;
+        who.MouseDown += OnDrag;
+        hint.MouseDown += OnDrag;
+        error.MouseDown += OnDrag;
+
+        Shown += delegate
+        {
+            Activate();
+            input.Focus();
+        };
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        ControlPaint.DrawBorder(e.Graphics, ClientRectangle, Color.FromArgb(66, 66, 74), ButtonBorderStyle.Solid);
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.Escape)
+        {
+            OnCancel(this, EventArgs.Empty);
+            return true;
+        }
+        if (keyData == Keys.Enter)
+        {
+            OnSubmit(this, EventArgs.Empty);
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    private void OnSubmit(object sender, EventArgs e)
+    {
+        string value = input.Text;
+        if (value.Length == 0)
+        {
+            error.Text = "请输入密码。";
+            input.Focus();
+            return;
+        }
+        input.Text = "";
+        decided = true;
+        Close();
+        accepted(value);
+    }
+
+    private void OnCancel(object sender, EventArgs e)
+    {
+        input.Text = "";
+        decided = true;
+        Close();
+        declined();
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        // Any close that did not come from one of the two buttons is a
+        // cancellation, so the host never waits on a dialog that is gone.
+        if (!decided)
+        {
+            decided = true;
+            input.Text = "";
+            declined();
+        }
+        base.OnFormClosing(e);
+    }
+
+    private void OnDrag(object sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        ReleaseCapture();
+        SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero);
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
 }

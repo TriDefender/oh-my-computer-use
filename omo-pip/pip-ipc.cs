@@ -208,4 +208,18 @@ internal static class PipJson
         root["message"] = message;
         return Serializer.Serialize(root);
     }
+
+    // Fail with a machine-readable reason next to the code. Used where one
+    // code has more than one cause: not_connected always means the child
+    // session is at its sign-in step (wait_auth_login), not that the pipe or
+    // the host process is down (pip_down / host_missing).
+    internal static string FailReason(string code, string message, string reason)
+    {
+        Dictionary<string, object> root = new Dictionary<string, object>();
+        root["ok"] = false;
+        root["code"] = code;
+        root["reason"] = reason;
+        root["message"] = message;
+        return Serializer.Serialize(root);
+    }
 }
