@@ -78,7 +78,7 @@ Grab the latest build from [Releases](../../releases):
 
 ### 2. Deploy
 
-Put the five exes in the same folder on a Windows host (Windows 10/11 Pro or higher — Home lacks the RDP hosting the child session needs). First run: click **Enable** in the window and accept the UAC prompt (once), then **Connect**; if the window shows a login screen, sign in inside the window. Fresh child sessions stay free of autostart popups (IM apps and friends); logon-trigger scheduled tasks may still run.
+Put the five exes in the same folder on a Windows host (Windows 10/11 Pro or higher — Home lacks the RDP hosting the child session needs). First run: click **Enable** in the window and accept the UAC prompt (once), then **Connect**. If the child session needs a sign-in, the host opens its own password prompt after a few seconds — the Windows logon UI inside the RDP view is a native control the agent cannot drive, so the host collects the password itself and passes it straight to the RDP client. It is used for that one connection and is never stored. Fresh child sessions stay free of autostart popups (IM apps and friends); logon-trigger scheduled tasks may still run.
 
 ### 3. Register the MCP server (every harness differs — best to let your agent handle the config)
 
