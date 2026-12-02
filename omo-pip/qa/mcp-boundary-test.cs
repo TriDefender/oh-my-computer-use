@@ -851,6 +851,7 @@ internal static class McpBoundaryTest
             Check("host down: a valid human call is forwarded like fast and reports pip_down", Code(Result(human)) == "pip_down");
             Check("host down: malformed human is still the argument verdict (never reaches the pipe)", Code(Result(malformed)) == "invalid_mode_arguments");
             Check("host down: an admitted fast call reports pip_down", Code(Result(fast)) == "pip_down");
+            Check("pip_down describes manual and tool-based restart", Text(Result(fast)).Contains("omo-pip-keep.exe") && Text(Result(fast)).Contains("cua_up"));
         }
         finally
         {
@@ -1295,6 +1296,7 @@ internal static class McpBoundaryTest
         SwitchIsExplicit(bridgeExe);
         TwoConcurrentClients(bridgeExe);
         HostSwapBetweenCalls(bridgeExe);
+        ReconnectAfterReload(bridgeExe);
     }
 
     // The test switch is explicit: --pipe:<guid> is honoured, anything else is refused
@@ -1348,6 +1350,29 @@ internal static class McpBoundaryTest
         string reply = run.Proc.StandardOutput.ReadLine();
         Check("a --pipe:<guid> bridge answers from the host on that pipe (" + (reply == null ? "no reply" : reply.Contains(host.Name) ? "wrong host" : "ok") + ")", reply != null && !reply.Contains(host.Name));
         return run;
+    }
+
+    private static void ReconnectAfterReload(string bridgeExe)
+    {
+        Guid pipe = Guid.NewGuid();
+        using (var first = new BridgeClient(bridgeExe, pipe))
+        {
+            using (var original = new FakeHost(pipe.ToString("D"), "new"))
+                Check("existing bridge answers before reload", Code(Result(first.Call("cua_status", Args()))) != "pip_down");
+            first.Proc.StandardInput.Close();
+            Check("bridge exits cleanly on EOF", first.Proc.WaitForExit(5000) && first.Proc.ExitCode == 0);
+        }
+        using (var replacement = new BridgeClient(bridgeExe, pipe))
+        {
+            string down = replacement.Call("cua_status", Args());
+            Check("replacement bridge reports the absent host with restart guidance",
+                Code(Result(down)) == "pip_down" && Text(Result(down)).Contains("cua_up"));
+            using (var restarted = new FakeHost(pipe.ToString("D"), "new"))
+                Check("replacement bridge reconnects after the host returns", Code(Result(replacement.Call("cua_status", Args()))) != "pip_down");
+        }
+        using (var kept = new FakeHost(pipe.ToString("D"), "new"))
+        using (var replacement = new BridgeClient(bridgeExe, pipe))
+            Check("replacement bridge can attach to a host already listening", Code(Result(replacement.Call("cua_status", Args()))) != "pip_down");
     }
 
     private static void HostSwapBetweenCalls(string bridgeExe)

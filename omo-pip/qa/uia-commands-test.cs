@@ -124,6 +124,7 @@ internal static class UiaCommandsTest
             GoneTitleCases();
             ControlType(fixture);
             RoundTwo(fixture);
+            RoundThree();
             HashReplies(fixture);
             GuardRefuses();
             CaseObservation(fixture);
@@ -317,6 +318,86 @@ internal static class UiaCommandsTest
             Equals(crop.Invoke(null, new object[] { native, frame }), frame));
         Check("unusable DWM bounds keep the full PrintWindow rectangle",
             Equals(crop.Invoke(null, new object[] { native, MakeRect(rectType, 0, 0, 0, 0) }), native));
+    }
+
+    private static void RoundThree()
+    {
+        const BindingFlags privateStatic = BindingFlags.NonPublic | BindingFlags.Static;
+        Type helper = typeof(PipUia);
+        MethodInfo keyEvent = helper.GetMethod("KeyEvent", privateStatic);
+        int[,] keys = {
+            { 0x12, 0, 0x38, 8 }, { -0x12, 0, 0x38, 10 },
+            { 0xA4, 0, 0x38, 8 }, { -0xA4, 0, 0x38, 10 },
+            { 0xA5, 0, 0x38, 9 }, { -0xA5, 0, 0x38, 11 },
+            { 0x20, 0x20, 0, 0 }, { -0x20, 0x20, 0, 2 },
+            { 0x73, 0x73, 0, 0 }, { -0x73, 0x73, 0, 2 }
+        };
+        for (int i = 0; i < keys.GetLength(0); i++)
+        {
+            object input = keyEvent.Invoke(null, new object[] { keys[i, 0], false });
+            object union = input.GetType().GetField("Union").GetValue(input);
+            object key = union.GetType().GetField("Keyboard").GetValue(union);
+            Type type = key.GetType();
+            Check("native Alt chord encoding for " + keys[i, 0],
+                Convert.ToInt32(type.GetField("Vk").GetValue(key)) == keys[i, 1] &&
+                Convert.ToInt32(type.GetField("Scan").GetValue(key)) == keys[i, 2] &&
+                Convert.ToInt32(type.GetField("Flags").GetValue(key)) == keys[i, 3]);
+        }
+
+        MethodInfo integrity = helper.GetMethod("IntegrityBlocks", privateStatic);
+        Check("medium-to-high integrity input is refused", (bool)integrity.Invoke(null, new object[] { 0x2000, 0x3000 }));
+        Check("same or unknown integrity is not a proven UIPI refusal",
+            !(bool)integrity.Invoke(null, new object[] { 0x2000, 0x2000 }) &&
+            !(bool)integrity.Invoke(null, new object[] { -1, 0x3000 }));
+        using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
+        {
+            Check("real token integrity reads a Windows RID",
+                (int)helper.GetMethod("IntegrityRid", privateStatic).Invoke(null, new object[] { identity.Token }) >= 0x1000);
+        }
+        var elevation = Parse((string)helper.GetMethod("ElevationDenied", privateStatic).Invoke(null, null));
+        Check("elevation refusal names the plain-coordinate sink fallback",
+            Code(elevation) == "input_elevation_denied" && Convert.ToString(elevation["hint"]).Contains("without hwnd"));
+
+        MethodInfo prepare = helper.GetMethod("PreparePaste", privateStatic);
+        int writes = 0;
+        bool focus = true;
+        bool matches = true;
+        Action rearm = delegate { writes++; matches = true; };
+        Func<bool> sameFocus = delegate { return focus; };
+        Func<bool> sameContent = delegate { return matches; };
+        object[] pasteArgs = { sameFocus, sameContent, rearm };
+        Check("an identical redirected clipboard does not require a rewrite", (bool)prepare.Invoke(null, pasteArgs) && writes == 0);
+        matches = false;
+        Check("a changed clipboard is re-armed once before any paste", (bool)prepare.Invoke(null, pasteArgs) && writes == 1);
+        matches = false;
+        pasteArgs[2] = (Action)delegate { writes++; };
+        Check("a second mismatch fails closed without another re-arm", !(bool)prepare.Invoke(null, pasteArgs) && writes == 2);
+        pasteArgs[2] = (Action)delegate { writes++; matches = true; focus = false; };
+        Check("focus lost after re-arm still blocks the paste", !(bool)prepare.Invoke(null, pasteArgs) && writes == 3);
+        Check("changed focus cannot re-arm the clipboard", !(bool)prepare.Invoke(null, pasteArgs) && writes == 3);
+
+        Type healthType = helper.GetNestedType("InputHealth", BindingFlags.NonPublic);
+        object health = Activator.CreateInstance(healthType, true);
+        MethodInfo record = healthType.GetMethod("Record"), report = healthType.GetMethod("Report");
+        var degraded = healthType.GetProperty("Degraded");
+        record.Invoke(health, new object[] { false, false, true, 0, 1L });
+        Check("ambiguous movement inside a clip margin does not count as a stall", !(bool)degraded.GetValue(health, null));
+        record.Invoke(health, new object[] { false, true, true, 0, 2L });
+        Check("one eligible stall is suspect", Equals(((Dictionary<string, object>)report.Invoke(health, new object[] { 3L }))["state"], "suspect"));
+        record.Invoke(health, new object[] { false, true, true, 0, 4L });
+        Check("two eligible stalls report the accepted-without-motion failure",
+            (bool)degraded.GetValue(health, null) && Equals(((Dictionary<string, object>)report.Invoke(health, new object[] { 5L }))["reason"], "accepted_without_cursor_motion"));
+        record.Invoke(health, new object[] { true, true, true, 0, 6L });
+        Check("confirmed movement clears the degradation latch", !(bool)degraded.GetValue(health, null));
+        record.Invoke(health, new object[] { false, true, false, 5, 7L });
+        record.Invoke(health, new object[] { false, true, false, 5, 30008L });
+        Check("stalls beyond the detection interval do not accumulate", !(bool)degraded.GetValue(health, null));
+        MethodInfo fits = helper.GetMethod("ProbeMoveFits", privateStatic);
+        var bounds = new System.Drawing.Rectangle(0, 0, 500, 500);
+        Check("only substantial moves with room to travel qualify",
+            (bool)fits.Invoke(null, new object[] { new System.Drawing.Point(100, 100), 16, 0, bounds }) &&
+            !(bool)fits.Invoke(null, new object[] { new System.Drawing.Point(490, 100), 16, 0, bounds }) &&
+            !(bool)fits.Invoke(null, new object[] { new System.Drawing.Point(100, 100), 1, 0, bounds }));
     }
 
     private static object MakeRect(Type type, int left, int top, int right, int bottom)

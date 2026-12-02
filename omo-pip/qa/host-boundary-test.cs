@@ -198,7 +198,7 @@ internal static class HostBoundaryTest
         Section("child sign-in rule", ChildSignInRule);
         Section("observations", ObservationsPass);
         Section("pointer marker math", PointerMarkerTables);
-        Section("round 2 input", RoundTwoInput);
+        Section("round 2 and 3 input", RoundTwoInput);
         Console.WriteLine(passed + " passed, " + failed + " failed");
         return failed == 0 ? 0 : 1;
     }
@@ -631,6 +631,14 @@ internal static class HostBoundaryTest
             }));
             MethodInfo key = typeof(PipForm).GetMethod("DoKey", BindingFlags.NonPublic | BindingFlags.Instance);
             Check("Fast key succeeds on full child acknowledgement", (bool)Parse((string)key.Invoke(form, new object[] { Args("vk", 65) }))["ok"]);
+            KeyRequest altSpace;
+            string keyError;
+            KeyRequest.TryParse(Args("vk", 32, "alt", true), out altSpace, out keyError);
+            var steps = altSpace.Chord().Steps;
+            Check("the shared Fast and Human Alt+Space chord keeps Alt held over the space pair",
+                steps.Count == 4 && steps[0].Vk == 18 && steps[0].Down &&
+                steps[1].Vk == 32 && steps[1].Down && steps[2].Vk == 32 && !steps[2].Down &&
+                steps[3].Vk == 18 && !steps[3].Down);
             acknowledge = false;
             Check("Fast key rejects a false-success empty acknowledgement", Code((string)key.Invoke(form, new object[] { Args("vk", 65) })) == "input_sink_dead");
             acknowledge = true;
@@ -662,8 +670,29 @@ internal static class HostBoundaryTest
             string reply = (string)click.Invoke(form, new object[] { Args("hwnd", 123, "x", 936, "y", 15, "shotWidth", 960, "shotHeight", 600) });
             Check("a covered caption click reports the helper refusal without a sink retry",
                 Code(reply) == "target_missed" && commands.Count == 2);
+            commands.Clear();
+            reply = (string)click.Invoke(form, new object[] { Args("hwnd", 123, "x", 976, "y", 45) });
+            Check("hwnd-only targeting passes desktop pixels without a second origin offset",
+                Code(reply) == "target_missed" && commands.Count == 1 && commands[0] == "window_click");
+
+            Set(form, "seamHelper", new Func<string, int, bool, bool, string>(delegate
+            {
+                return "{\"ok\":false,\"code\":\"input_elevation_denied\",\"hint\":\"without hwnd\"}";
+            }));
+            reply = (string)click.Invoke(form, new object[] { Args("hwnd", 123, "x", 976, "y", 45) });
+            Check("elevation refusal from hwnd click keeps the sink hint",
+                Code(reply) == "input_elevation_denied" && Convert.ToString(Parse(reply)["hint"]) == "without hwnd");
+            MethodInfo key = typeof(PipForm).GetMethod("DoKey", BindingFlags.NonPublic | BindingFlags.Instance);
+            reply = (string)key.Invoke(form, new object[] { Args("vk", 65) });
+            Check("elevation refusal from Fast key stays explicit", Code(reply) == "input_elevation_denied");
+
         }
 
+        string healthReply = "{\"ok\":true,\"result\":{\"visible\":false,\"inputHealth\":{\"state\":\"input_degraded\"}}}";
+        var health = HostStatus.InputHealthFromHelperReply(healthReply) as Dictionary<string, object>;
+        Check("input degradation is reported even when the cursor is hidden",
+            HostStatus.CursorFromHelperReply(healthReply) == null && health != null && Equals(health["state"], "input_degraded"));
+        Check("an unavailable helper does not replay cached health", HostStatus.InputHealthFromHelperReply(null) == null);
         Type cursor = typeof(PipForm).GetNestedType("RealCursor", BindingFlags.NonPublic);
         object reading = Activator.CreateInstance(cursor, true);
         cursor.GetField("ForegroundKnown").SetValue(reading, true);
