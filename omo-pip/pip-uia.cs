@@ -417,6 +417,7 @@ internal static class PipUia
         NativePoint point = new NativePoint { X = x, Y = y };
         if (!HitsWindow(point, window))
             return Fail("target_missed", "The target window is covered or has moved. Take a new window screenshot.");
+        if (HigherIntegrity(WindowFromPoint(point))) return ElevationDenied();
         if (ClientGone() || ChildSessionGuard(cmd) != null || !SetCursorPos(x, y) || Pos() != new Point(x, y))
             return Fail("input_refused", "The child desktop refused positioning for the window click.");
 
@@ -426,6 +427,7 @@ internal static class PipUia
         events[1].Union.Mouse.Flags = down << 1;
         if (ClientGone() || ChildSessionGuard(cmd) != null || !HitsWindow(point, window))
             return Fail("input_refused", "The click destination changed before delivery.");
+        if (HigherIntegrity(WindowFromPoint(point))) return ElevationDenied();
         int size = Marshal.SizeOf(typeof(Input));
         uint sent = SendInput(2, events, size);
         if (sent == 2) return Ok(new Dictionary<string, object> { { "sent", sent } });
@@ -452,6 +454,12 @@ internal static class PipUia
         {
             key.Scan = (ushort)(code - 1);
             key.Flags = 4; // KEYEVENTF_UNICODE
+        }
+        else if (code == 0x12 || code == 0xA4 || code == 0xA5)
+        {
+            // Left Alt is scan 38; right Alt is its E0-prefixed counterpart.
+            key.Scan = 0x38;
+            key.Flags = code == 0xA5 ? 0x0009u : 0x0008u; // SCANCODE | EXTENDEDKEY
         }
         else
         {
@@ -500,16 +508,23 @@ internal static class PipUia
                 gui.Focus.ToInt64().ToString(CultureInfo.InvariantCulture) != Str(cmd, "focusHwnd"))
                 return Fail("focus_changed", "Child keyboard focus changed before delivery.");
         }
+        if (ChildSessionGuard(cmd) != null || ClientGone())
+            return Fail("input_refused", "The child session changed before keyboard delivery.");
+        bool presses = Array.Exists(events, delegate(object code) { return (int)code > 0; });
+        if (presses && HigherIntegrity(KeyboardTarget())) return ElevationDenied();
+        if (presses && inputHealth.Degraded)
+            return Fail("input_degraded", "Child relative input repeatedly failed cursor readback. Retry a Human move to check recovery, or reconnect the child session.");
+
         string token = Str(cmd, "pasteToken");
         if (token.Length > 0)
         {
-            AutomationElement focus = Property(delegate { return AutomationElement.FocusedElement; }, null);
-            if (token != pasteToken || pasteSent || GetForegroundWindow() != pasteWindow ||
-                GetClipboardSequenceNumber() != pasteSequence || (pasteControl != null && !pasteControl.Equals(focus)))
-                return Fail("paste_unverified", "The child clipboard or focus changed before Ctrl+V.");
+            if (!PreparePaste(delegate { return PasteDestinationMatches(token); }, PasteClipboardCurrent,
+                delegate { WriteClipboard(pasteText, 4); }))
+                return Fail("paste_unverified", "The child clipboard or focus could not be confirmed before Ctrl+V.");
         }
         if (ChildSessionGuard(cmd) != null || ClientGone())
             return Fail("input_refused", "The child session changed before keyboard delivery.");
+        if (token.Length > 0 && HigherIntegrity(KeyboardTarget())) return ElevationDenied();
         int size = Marshal.SizeOf(typeof(Input));
         uint sent = SendInput((uint)input.Length, input, size);
         if (token.Length > 0 && sent > 0) pasteSent = true;
@@ -531,6 +546,81 @@ internal static class PipUia
         return Fail("input_partial", "The child desktop accepted only part of the keyboard batch.");
     }
 
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("advapi32.dll")]
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll")]
+    private static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr value, int size, out int needed);
+    [DllImport("advapi32.dll")]
+    private static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+    [DllImport("advapi32.dll")]
+    private static extern IntPtr GetSidSubAuthority(IntPtr sid, uint index);
+
+    private static int IntegrityRid(IntPtr token)
+    {
+        const int tokenIntegrityLevel = 25;
+        int bytes;
+        GetTokenInformation(token, tokenIntegrityLevel, IntPtr.Zero, 0, out bytes);
+        if (bytes <= 0) return -1;
+        IntPtr buffer = Marshal.AllocHGlobal(bytes);
+        try
+        {
+            if (!GetTokenInformation(token, tokenIntegrityLevel, buffer, bytes, out bytes)) return -1;
+            IntPtr sid = Marshal.ReadIntPtr(buffer);
+            int count = Marshal.ReadByte(GetSidSubAuthorityCount(sid));
+            return count > 0 ? Marshal.ReadInt32(GetSidSubAuthority(sid, (uint)(count - 1))) : -1;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private static bool IntegrityBlocks(int sender, int target)
+    {
+        return sender >= 0 && target > sender;
+    }
+
+    private static bool HigherIntegrity(IntPtr target)
+    {
+        if (target == IntPtr.Zero) return false;
+        uint pid;
+        GetWindowThreadProcessId(target, out pid);
+        IntPtr process = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (process == IntPtr.Zero) return false;
+        try
+        {
+            IntPtr token;
+            if (!OpenProcessToken(process, 0x0008, out token)) return false;
+            try
+            {
+                using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
+                    return IntegrityBlocks(IntegrityRid(identity.Token), IntegrityRid(token));
+            }
+            finally { CloseHandle(token); }
+        }
+        finally { CloseHandle(process); }
+    }
+
+    private static IntPtr KeyboardTarget()
+    {
+        IntPtr foreground = GetForegroundWindow();
+        if (foreground == IntPtr.Zero) return foreground;
+        uint pid;
+        uint thread = GetWindowThreadProcessId(foreground, out pid);
+        GuiThreadInfo gui = new GuiThreadInfo { Size = Marshal.SizeOf(typeof(GuiThreadInfo)) };
+        return GetGUIThreadInfo(thread, ref gui) && gui.Focus != IntPtr.Zero ? gui.Focus : foreground;
+    }
+
+    private static string ElevationDenied()
+    {
+        return Json.Serialize(new Dictionary<string, object> {
+            { "ok", false }, { "code", "input_elevation_denied" },
+            { "message", "The target has a higher Windows integrity level than the child input helper." },
+            { "hint", "For a click, use plain desktop x,y without hwnd to use the RDP mouse sink." }
+        });
+    }
+
     // ---- child clipboard ---------------------------------------------------------
 
     private static string pasteToken;
@@ -543,6 +633,57 @@ internal static class PipUia
 
     [DllImport("user32.dll")]
     private static extern uint GetClipboardSequenceNumber();
+
+    // Readback can survive a sequence bump when RDP republishes the same
+    // data. If the content differs, write once and check the original focus
+    // again. A failed check must never cause a Ctrl+V or a key replay.
+    private static bool PreparePaste(Func<bool> sameFocus, Func<bool> clipboardCurrent, Action rearm)
+    {
+        if (!sameFocus()) return false;
+        if (!clipboardCurrent())
+        {
+            try { rearm(); }
+            catch (InvalidOperationException) { return false; }
+            if (!clipboardCurrent()) return false;
+        }
+        return sameFocus();
+    }
+
+    private static bool PasteClipboardCurrent()
+    {
+        return GetClipboardSequenceNumber() == pasteSequence || ClipboardMatchesPaste();
+    }
+
+    private static bool PasteDestinationMatches(string token)
+    {
+        if (token != pasteToken || pasteSent || GetForegroundWindow() != pasteWindow) return false;
+        AutomationElement focus = Property(delegate { return AutomationElement.FocusedElement; }, null);
+        return pasteControl == null || pasteControl.Equals(focus);
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetClipboardData(uint format);
+    [DllImport("kernel32.dll")]
+    private static extern UIntPtr GlobalSize(IntPtr handle);
+
+    private static bool ClipboardMatchesPaste()
+    {
+        if (!OpenClipboard(IntPtr.Zero)) return false;
+        try
+        {
+            IntPtr data = GetClipboardData(ClipUnicodeFormat);
+            if (data == IntPtr.Zero || GlobalSize(data).ToUInt64() < ((ulong)pasteText.Length + 1) * 2) return false;
+            IntPtr view = GlobalLock(data);
+            if (view == IntPtr.Zero) return false;
+            try
+            {
+                return Marshal.ReadInt16(view, pasteText.Length * 2) == 0 &&
+                    string.Equals(Marshal.PtrToStringUni(view, pasteText.Length), pasteText, StringComparison.Ordinal);
+            }
+            finally { GlobalUnlock(data); }
+        }
+        finally { CloseClipboard(); }
+    }
 
     private static string ReadPasteValue(AutomationElement element)
     {
@@ -616,7 +757,7 @@ internal static class PipUia
     // is in place, so a paste the host sends next can never race an older
     // clipboard. The clipboard is briefly contended by design, so the open is
     // retried inside a small budget instead of failing on the first refusal.
-    private static Dictionary<string, object> ClipSet(string text)
+    private static void WriteClipboard(string text, int attempts)
     {
         if (text.Length == 0)
         {
@@ -656,7 +797,7 @@ internal static class PipUia
             throw;
         }
         bool opened = false;
-        for (int attempt = 0; attempt < 20 && !opened; attempt++)
+        for (int attempt = 0; attempt < attempts && !opened; attempt++)
         {
             opened = OpenClipboard(owner.Handle);
             if (!opened) Thread.Sleep(25);
@@ -683,13 +824,19 @@ internal static class PipUia
             owner.DestroyHandle();
             if (allocated != IntPtr.Zero) GlobalFree(allocated);
         }
+    }
+
+    private static Dictionary<string, object> ClipSet(string text)
+    {
+        pasteToken = null;
+        pasteWindow = GetForegroundWindow();
+        pasteControl = Property(delegate { return AutomationElement.FocusedElement; }, null);
+        pasteBefore = Property(delegate { return ReadPasteValue(pasteControl); }, null);
+        WriteClipboard(text, 20);
         Dictionary<string, object> result = new Dictionary<string, object>();
         pasteSent = false;
         pasteToken = Guid.NewGuid().ToString("N");
         pasteText = text;
-        pasteWindow = GetForegroundWindow();
-        pasteControl = Property(delegate { return AutomationElement.FocusedElement; }, null);
-        pasteBefore = Property(delegate { return ReadPasteValue(pasteControl); }, null);
         result["token"] = pasteToken;
         result["length"] = text.Length;
         return result;
@@ -753,6 +900,73 @@ internal static class PipUia
         return Clamp(size, clamp);
     }
 
+    [DllImport("user32.dll")]
+    private static extern bool GetClipCursor(out Rect bounds);
+
+    private static readonly InputHealth inputHealth = new InputHealth();
+
+    // Observe only requested moves. Status remains read-only. A clipped or
+    // sub-threshold nudge is inconclusive and cannot trigger the detector.
+    private static bool CanProbeMove(Point before, int sx, int sy)
+    {
+        Rect clip;
+        if (!GetClipCursor(out clip)) return false;
+        int left = GetSystemMetrics(76), top = GetSystemMetrics(77);
+        return ProbeMoveFits(before, sx, sy, Rectangle.FromLTRB(clip.Left, clip.Top, clip.Right, clip.Bottom)) &&
+            ProbeMoveFits(before, sx, sy, new Rectangle(left, top, GetSystemMetrics(78), GetSystemMetrics(79)));
+    }
+
+    private static bool ProbeMoveFits(Point before, int sx, int sy, Rectangle bounds)
+    {
+        // Keep both the requested step and acceleration margin on-screen.
+        return Math.Max(Math.Abs(sx), Math.Abs(sy)) >= 8 &&
+            bounds.Contains(before) && bounds.Contains(before.X + sx * 4, before.Y + sy * 4);
+    }
+
+    private sealed class InputHealth
+    {
+        private int stalls;
+        private long lastSampleMs;
+        private string reason;
+        private int error;
+        private const int MaxGapMs = 30000;
+
+        public bool Degraded { get { return stalls >= 2; } }
+
+        public void Record(bool advanced, bool eligible, bool accepted, int nativeError, long now)
+        {
+            if (advanced)
+            {
+                stalls = 0;
+                lastSampleMs = now;
+                reason = "cursor_advanced";
+                error = 0;
+            }
+            else if (eligible)
+            {
+                if (!Degraded && now - lastSampleMs > MaxGapMs) stalls = 0;
+                stalls = Math.Min(2, stalls + 1);
+                lastSampleMs = now;
+                reason = accepted ? "accepted_without_cursor_motion" : "sendinput_rejected";
+                error = nativeError;
+            }
+        }
+
+        public Dictionary<string, object> Report(long now)
+        {
+            return new Dictionary<string, object> {
+                { "state", Degraded ? "input_degraded" : stalls > 0 ? "suspect" :
+                    reason == null ? "unknown" : "responsive" },
+                { "reason", reason },
+                { "consecutiveStalls", stalls },
+                { "sampleAgeMs", reason == null ? (object)null : Math.Max(0, now - lastSampleMs) },
+                { "win32Error", error }
+            };
+        }
+    }
+
+    private static readonly Stopwatch healthClock = Stopwatch.StartNew();
+
     // One bounded relative move from the real cursor by (dx,dy). Stops on
     // convergence (Euclidean residual <= tolerancePx), on a send that moved
     // nothing, on the send cap, or when the host disconnects/signals. Every
@@ -790,7 +1004,7 @@ internal static class PipUia
                 break;
             }
             int sx, sy;
-            if (Math.Abs(ex) >= RelBigPx || Math.Abs(ey) >= RelBigPx)
+            if (Math.Abs((long)ex) >= RelBigPx || Math.Abs((long)ey) >= RelBigPx)
             {
                 sx = StepSize(ex / gainX * RelSafety, ex, RelClampPx);
                 sy = StepSize(ey / gainY * RelSafety, ey, RelClampPx);
@@ -801,6 +1015,7 @@ internal static class PipUia
                 sy = StepSize(ey / smallY, ey, RelClampPx);
             }
             Point before = p;
+            bool eligible = CanProbeMove(before, sx, sy);
             Input[] input = new Input[1];
             input[0].Type = 0;
             input[0].Union.Mouse.X = sx;
@@ -813,7 +1028,12 @@ internal static class PipUia
             hop["sentY"] = sy;
             if (accepted != 1)
             {
-                hop["error"] = Marshal.GetLastWin32Error();
+                int nativeError = Marshal.GetLastWin32Error();
+                hop["error"] = nativeError;
+                hop["x"] = before.X;
+                hop["y"] = before.Y;
+                path.Add(hop);
+                inputHealth.Record(false, eligible, false, nativeError, healthClock.ElapsedMilliseconds);
                 reason = "no_progress";
                 break;
             }
@@ -825,6 +1045,7 @@ internal static class PipUia
             hop["x"] = p.X;
             hop["y"] = p.Y;
             path.Add(hop);
+            inputHealth.Record(p != before, eligible, true, 0, healthClock.ElapsedMilliseconds);
             int movedX = p.X - before.X;
             int movedY = p.Y - before.Y;
             if (Math.Abs(sx) >= RelBigPx && movedX != 0) gainX = Math.Max(gainX, Math.Min(4.0, (double)movedX / sx));
@@ -862,6 +1083,7 @@ internal static class PipUia
         result["converged"] = errorPx <= tolerance;
         result["sends"] = sends;
         result["stopReason"] = reason;
+        result["inputHealth"] = inputHealth.Report(healthClock.ElapsedMilliseconds);
         result["path"] = path;
         result["sessionId"] = Process.GetCurrentProcess().SessionId;
         result["pid"] = Process.GetCurrentProcess().Id;
@@ -1373,6 +1595,7 @@ internal static class PipUia
         item["focusHwnd"] = focus.ToInt64();
         item["focusClass"] = focusClass;
         item["focusCtrlId"] = focusCtrlId;
+        item["inputHealth"] = inputHealth.Report(healthClock.ElapsedMilliseconds);
         item["focusQuerySucceeded"] = guiRead;
         item["focusResolved"] = guiRead && focus != IntPtr.Zero && focus != foreground;
         return item;

@@ -859,8 +859,14 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
     string IHostCommandTarget.Status()
     {
         // The helper round trip runs here, never on the UI thread.
-        object cursor = ObserveChildCursor();
-        return OnUi(delegate { return StatusReply(cursor); });
+        string helper = ObserveChildCursor();
+        object cursor = HostStatus.CursorFromHelperReply(helper);
+        return OnUi(delegate
+        {
+            Dictionary<string, object> info = StatusInfo(cursor);
+            info["inputHealth"] = connected ? HostStatus.InputHealthFromHelperReply(helper) : null;
+            return PipJson.Ok(info);
+        });
     }
 
     string IHostCommandTarget.Observe(string line)
@@ -906,8 +912,13 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
     // null; the host keeps no older position to repeat.
     private string StatusReply(object cursor)
     {
-        return PipJson.Ok(HostStatus.Info(connected, rdp.ClientSize.Width, rdp.ClientSize.Height, desktopWidth, desktopHeight, armed,
-            armed && connected ? gate.Lease : null, cursor, connectionReason));
+        return PipJson.Ok(StatusInfo(cursor));
+    }
+
+    private Dictionary<string, object> StatusInfo(object cursor)
+    {
+        return HostStatus.Info(connected, rdp.ClientSize.Width, rdp.ClientSize.Height, desktopWidth, desktopHeight, armed,
+            armed && connected ? gate.Lease : null, cursor, connectionReason);
     }
 
     // Pipe worker. Fast typing. Pure ASCII goes out as unicode key events one
@@ -1010,20 +1021,23 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         int y = PipJson.Int(cmd, "y", 0);
         string button = PipJson.String(cmd, "button", "left");
         int buttonType = button == "right" ? 1 : button == "middle" ? 2 : 0;
-        bool ToWindow = false;
-        uint dx = 0;
-        uint dy = 0;
+        long hwnd = Convert.ToInt64(cmd.ContainsKey("hwnd") ? cmd["hwnd"] : null);
+        uint dx;
+        uint dy;
         try
         {
-            ToWindow = MapWindowPoint(cmd, x, y, out dx, out dy);
+            // Supplying a positive shot dimension explicitly selects the
+            // legacy image-space form. Otherwise x/y are desktop pixels.
+            if (hwnd != 0 && (PipJson.Int(cmd, "shotWidth", 0) > 0 || PipJson.Int(cmd, "shotHeight", 0) > 0))
+                MapWindowPoint(cmd, hwnd, x, y, out dx, out dy);
+            else
+                ToDesktop(x, y, out dx, out dy);
         }
         catch (Exception ex)
         {
-            // A window was named but its rect could not be mapped: refuse
-            // rather than fall back to the desktop point.
             return PipJson.Fail("invalid_argument", ex.GetBaseException().Message);
         }
-        if (ToWindow)
+        if (hwnd != 0)
         {
             // Window-shot points are native child pixels, including the caption.
             // Let the child desktop perform the non-client or app hit test.
@@ -1036,14 +1050,6 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
             if (!IsTrue(reply, "ok")) return PipJson.Of(reply);
             MarkRealPointer((int)dx, (int)dy);
             return PipJson.Ok(PointResult(cmd, dx, dy));
-        }
-        try
-        {
-            ToDesktop(x, y, out dx, out dy);
-        }
-        catch (Exception ex)
-        {
-            return PipJson.Fail("invalid_argument", ex.GetBaseException().Message);
         }
         MoveAgentPointer(dx, dy);
         Input(delegate(IMsRdpInputSink sink) { return sink.SendMouseButtonEvent(buttonType, -1, dx, dy); }, "down");
@@ -1217,7 +1223,7 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
             request["focusClass"] = focus.FocusClass;
             request["focusCtrlId"] = focus.FocusCtrlId;
         }
-        Dictionary<string, object> reply = ParseReply(AskHelper(PipJson.Of(request), 500, holdContext == null && pasteToken == null && events[0] > 0, false));
+        Dictionary<string, object> reply = ParseReply(AskHelper(PipJson.Of(request), pasteToken == null ? 500 : 1200, holdContext == null && pasteToken == null && events[0] > 0, false));
         object raw;
         if (reply != null && IsTrue(reply, "ok") && reply.TryGetValue("result", out raw))
         {
@@ -1225,7 +1231,7 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
             if (result != null && PipJson.Int(result, "sent", 0) == events.Length) return null;
         }
         string code = reply == null ? "" : PipJson.String(reply, "code", "");
-        if (code == "input_refused" || code == "focus_changed" || code == "paste_unverified")
+        if (code == "input_refused" || code == "focus_changed" || code == "paste_unverified" || code == "input_elevation_denied" || code == "input_degraded" || code == "input_partial")
             return PipJson.Of(reply);
         return PipJson.Fail("input_sink_dead", "The child keyboard transport did not confirm input. Inspect the target before retrying.");
     }
@@ -1235,7 +1241,8 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         string failure = KeyboardReply(new[] { down ? code : -code }, unicode, null, down ? holdContext : null);
         if (failure == null) return;
         string reason = PipJson.String(ParseReply(failure), "code", "");
-        if (reason == "input_refused" || reason == "focus_changed") throw new InvalidOperationException(failure);
+        if (reason == "input_refused" || reason == "focus_changed" || reason == "input_elevation_denied" || reason == "input_degraded")
+            throw new ChildKeyRefusedException(reason);
         throw new IOException(failure);
     }
 
@@ -1316,25 +1323,8 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         return result;
     }
 
-    // True when the request names a window and its rect maps the point inside
-    // the child desktop (dx, dy set). False only when no window is named.
-    // Throws when a window is named but cannot be used: an unknown handle, an
-    // empty rect, or a point that would fall outside the child desktop. The
-    // documented fallback (a shot size below 1 means the window size) stays.
-    private bool MapWindowPoint(Dictionary<string, object> cmd, int x, int y, out uint dx, out uint dy)
+    private void MapWindowPoint(Dictionary<string, object> cmd, long hwnd, int x, int y, out uint dx, out uint dy)
     {
-        dx = 0;
-        dy = 0;
-        long hwnd = 0;
-        object raw;
-        if (!cmd.TryGetValue("hwnd", out raw) || raw == null || !long.TryParse(Convert.ToString(raw), out hwnd) || hwnd == 0)
-        {
-            return false;
-        }
-        if (hwnd < 0)
-        {
-            throw new InvalidOperationException("hwnd must be a positive window handle.");
-        }
         string reply = AskHelper("{\"cmd\":\"rect\",\"hwnd\":" + hwnd + "}");
         Dictionary<string, object> parsed = new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(reply) as Dictionary<string, object>;
         if (parsed == null || !parsed.ContainsKey("ok") || !Convert.ToBoolean(parsed["ok"]))
@@ -1352,7 +1342,6 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         {
             throw new InvalidOperationException(problem);
         }
-        return true;
     }
 
     private void OnKill(object sender, EventArgs e)
@@ -1709,10 +1698,10 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
     // Worker only, for cua_status: a cheap look at the real pointer, or null
     // (= unavailable: no helper, no answer, failed or hidden) so the reply
     // reports no cursor rather than an older one.
-    private object ObserveChildCursor()
+    private string ObserveChildCursor()
     {
         if (!HelperRunning()) return null;
-        return HostStatus.CursorFromHelperReply(AskHelper("{\"cmd\":\"cursor\"}", 800, false, false));
+        return AskHelper("{\"cmd\":\"cursor\"}", 800, false, false);
     }
 
     private static Dictionary<string, object> ParseReply(string reply)
@@ -2010,10 +1999,32 @@ internal static class HostRouter
 // read or is hidden.
 internal static class HostStatus
 {
+    internal static object InputHealthFromHelperReply(string reply)
+    {
+        Dictionary<string, object> result = HelperResult(reply);
+        object value;
+        return result != null && result.TryGetValue("inputHealth", out value) ? value as Dictionary<string, object> : null;
+    }
+
     // The pointer a status reply reports for one helper "cursor" observation.
     // Null unless the reply is ok and says the cursor is visible with x and y.
     internal static object CursorFromHelperReply(string reply)
     {
+        Dictionary<string, object> result = HelperResult(reply);
+        if (result == null || !IsTrue(result, "visible") || !result.ContainsKey("x") || !result.ContainsKey("y")) return null;
+        try
+        {
+            return Point(Convert.ToInt32(result["x"]), Convert.ToInt32(result["y"]));
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static Dictionary<string, object> HelperResult(string reply)
+    {
+        if (reply == null) return null;
         Dictionary<string, object> parsed;
         try
         {
@@ -2024,16 +2035,7 @@ internal static class HostStatus
             return null;
         }
         if (parsed == null || !IsTrue(parsed, "ok")) return null;
-        Dictionary<string, object> result = parsed.ContainsKey("result") ? parsed["result"] as Dictionary<string, object> : null;
-        if (result == null || !IsTrue(result, "visible") || !result.ContainsKey("x") || !result.ContainsKey("y")) return null;
-        try
-        {
-            return Point(Convert.ToInt32(result["x"]), Convert.ToInt32(result["y"]));
-        }
-        catch (Exception)
-        {
-            return null;
-        }
+        return parsed.ContainsKey("result") ? parsed["result"] as Dictionary<string, object> : null;
     }
 
     internal static Dictionary<string, object> Info(bool connected, int width, int height, int desktopWidth, int desktopHeight, bool armed, string lease, object cursor, string connectionReason)

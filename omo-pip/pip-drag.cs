@@ -419,6 +419,8 @@ internal sealed partial class PipForm
         result["steps"] = done;
         result["durationMs"] = duration;
         result["path"] = path;
+        object health;
+        if (lastTravel != null && lastTravel.TryGetValue("inputHealth", out health)) result["inputHealth"] = health;
         // What really went out: the press (acknowledged, or unknown when the
         // transport threw), the move steps acknowledged by the helper, and
         // whether the button-up was acknowledged (released, above).

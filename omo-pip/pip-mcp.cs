@@ -222,7 +222,7 @@ internal static class PipMcp
             Tool("cua_screenshot", "Capture the child session desktop at native desktop pixels (desktopWidth x desktopHeight), not the scaled pip view, returned as an image/png content block plus a compact metadata text block: width, height, desktopWidth, desktopHeight. Coordinates are native desktop pixels. Use only when cua_tree and cua_window_shot cannot see the target.", screenshot),
             Tool("cua_element_at", "Report the UI Automation control at one point of the child session desktop. x,y are native desktop pixels in the same coordinate space as cua_screenshot (virtual-screen origin); no image is returned. Returns found, controlType, name, automationId, class, bounding rect, enabled/offscreen/focused, and the top-level window (hwnd,title) under the point — found:false still names that window. Prefer cua_tree for structure and cua_wait_for for appearance; use this when you must know what is at a specific pixel before cua_click. After a wait_for, use cua_tree or cua_window_shot to inspect the result.", elementAt),
             Tool("cua_wait_for", "Wait until a window, a UI text/control, or a stable screen appears — one call and one text reply instead of polling cua_screenshot. kind=window waits for a top-level window title substring; Windows Start is a shell overlay, so use cua_screenshot to verify it; kind=text waits for a UI Automation name substring (substring containment, not equality — pass the exact text cua_tree shows; matching ignores letter case; pass hwnd/title to scope it: an unscoped search walks the desktop tree bounded at 160 nodes like cua_tree and can miss an element beyond that bound); kind=element waits for at least one of automationId/name/controlType (controlType must be one of the standard UIA types — pass what cua_tree shows, e.g. ControlType.Window; anything else ends the wait immediately with an error); kind=stable waits for two consecutive identical captures (scope with hwnd/title when a blinking caret never settles). timeoutMs 0..15000 (default 5000; 0 = check once; kind=stable needs a timeoutMs above 0), pollMs 100..5000 (default 250; kind=stable defaults to 500 and needs at least 400). Returns satisfied:true/false with elapsedMs and polls; a timeout is a normal answer (ok:true, with reason when a scoped window disappeared), not an error. absent:true inverts window/text/element: the wait is satisfied when the target is gone, and a scope window that disappears satisfies it immediately. When satisfied, inspect the result with cua_tree or cua_window_shot. Tool calls are serialized: this call blocks the omo-pip channel until it returns. Against an older host or helper without these commands, the wait ends immediately with that unknown_cmd error; an unknown controlType likewise ends it immediately with invalid_arguments.", waitFor),
-            Tool("cua_click", "Click inside the child session. Without hwnd, x,y are native desktop pixels from cua_screenshot. With hwnd, x,y are native window pixels from cua_window_shot; pass shotWidth and shotHeight from cua_window_shot. Does not move the physical cursor. button is left, right or middle." + lease + mode, click),
+            Tool("cua_click", "Click inside the child session. x,y are native child-desktop pixels with or without hwnd. hwnd verifies the hit belongs to that window. To use image-relative x,y with hwnd, explicitly supply at least one positive shot dimension (shotWidth/shotHeight) from cua_window_shot. Does not move the physical cursor. button is left, right or middle." + lease + mode, click),
             Tool("cua_move", "Move the pointer inside the pip session only. x,y are native desktop pixels from cua_screenshot." + lease + mode, move),
             Tool("cua_type", "Type Unicode text into the pip session. Does not use the physical keyboard. Pure ASCII goes out as key events; non-ASCII text travels via the child session's clipboard (set by the helper, then pasted) because some targets mangle injected unicode characters." + lease + mode, type),
             Tool("cua_key", "Send a virtual key into the pip session. vk is a Windows virtual-key code (1..254); ctrl, alt, shift and win are booleans." + lease + mode, key),
@@ -329,7 +329,7 @@ internal static class PipMcp
         }
         catch (Exception ex)
         {
-            reply = Fail("pip_down", ex.GetBaseException().Message);
+            reply = PipeDown(ex);
         }
         Dictionary<string, object> parsed = Parse(reply);
         bool ok = parsed != null && IsTrue(parsed, "ok");
@@ -500,6 +500,27 @@ internal static class PipMcp
         {
             return false;
         }
+    }
+
+    private static string PipeDown(Exception error)
+    {
+        string state = "The host pipe did not answer.";
+        if (PipName == "omo-pip")
+        {
+            try
+            {
+                using (Process host = RunningHost(HostExe()))
+                {
+                    if (host == null) state = "The host is not running.";
+                }
+            }
+            catch (Exception)
+            {
+                // Keep the pipe error if the process inventory is unavailable.
+            }
+        }
+        return Fail("pip_down", state + " Start omo-pip-keep.exe or call cua_up, then read cua_status for the current lease. " +
+            error.GetBaseException().Message);
     }
 
     private static string Pipe(string line)
@@ -850,7 +871,7 @@ internal static class PipMcp
             }
             catch (Exception ex)
             {
-                reply = Fail("pip_down", ex.GetBaseException().Message);
+                reply = PipeDown(ex);
             }
             Dictionary<string, object> parsed = Parse(reply);
             bool ok = parsed != null && IsTrue(parsed, "ok");

@@ -50,6 +50,9 @@ internal static class StopCodes
             case ConsoleChanged: return "The active console session changed; nothing further was sent.";
             case HelperChanged: return "The child session helper changed; nothing further was sent.";
             case FocusChanged: return "The child foreground window or focused control changed; nothing further was sent.";
+            case "input_elevation_denied": return "The target is elevated above the child helper. For a click, use plain desktop x,y without hwnd.";
+            case "input_degraded": return "Child injection failed cursor readback. Retry a Human move to check recovery, or reconnect the child session.";
+            case "input_refused": return "The child desktop did not accept the input.";
             case FocusUnverified: return "The child foreground window could not be verified; nothing further was sent.";
             case ContextUnverified: return "The child session identity could not be verified; nothing was sent.";
             case CursorUnavailable: return "The child session's real cursor could not be read; nothing was sent.";

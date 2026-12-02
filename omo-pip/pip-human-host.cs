@@ -130,7 +130,9 @@ internal sealed partial class PipForm
                 {
                     // A press whose call failed ambiguously may be down: it is
                     // owed an up like any other. A refusal (hr < 0) is not.
-                    if (ex is InvalidOperationException) sendRefusal = PacedTyping.StopSendFailed;
+                    ChildKeyRefusedException refused = ex as ChildKeyRefusedException;
+                    if (refused != null) sendRefusal = refused.Message;
+                    else if (ex is InvalidOperationException) sendRefusal = PacedTyping.StopSendFailed;
                     else if (down) form.Owe(new OwedRelease(OwedKind.Scan, vk));
                     throw;
                 }
@@ -190,7 +192,7 @@ internal sealed partial class PipForm
                     sendRefusal = code;
                     return code;
                 }
-                outcome[0] = form.SendUnicodeEvent(codeUnit, down);
+                outcome[0] = form.SendUnicodeEvent(codeUnit, down, delegate(string reason) { sendRefusal = reason; });
                 return (string)null;
             });
             if (stopped != null) return UnicodeOutcome.Refused;
@@ -216,7 +218,7 @@ internal sealed partial class PipForm
     // UI thread. One Unicode key event through the child helper, recording what is
     // held with its destination. Throws nothing: a transport exception is an
     // Unknown outcome.
-    private UnicodeOutcome SendUnicodeEvent(ushort codeUnit, bool down)
+    private UnicodeOutcome SendUnicodeEvent(ushort codeUnit, bool down, Action<string> refused = null)
     {
         try
         {
@@ -226,6 +228,11 @@ internal sealed partial class PipForm
                 short keyUp = (short)(down ? 0 : -1);
                 Input(delegate(IMsRdpInputSink sink) { return sink.SendKeyboardEvent(1, codeUnit, keyUp, 0, 0); }, down ? "unicode-down" : "unicode-up");
             }
+        }
+        catch (ChildKeyRefusedException ex)
+        {
+            if (refused != null) refused(ex.Message);
+            return UnicodeOutcome.Refused;
         }
         catch (InvalidOperationException)
         {
@@ -565,4 +572,9 @@ internal sealed class OwedRelease
         Kind = kind;
         Key = key;
     }
+}
+
+internal sealed class ChildKeyRefusedException : InvalidOperationException
+{
+    public ChildKeyRefusedException(string reason) : base(reason) { }
 }

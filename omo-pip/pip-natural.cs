@@ -549,6 +549,8 @@ internal sealed partial class PipForm
             result["residual"] = Point(rx, ry);
             result["errorPx"] = Math.Round(error, 3);
             result["stopReason"] = stopReason;
+            object health;
+            if (travel != null && travel.TryGetValue("inputHealth", out health)) result["inputHealth"] = health;
             result["target"] = Point((int)Math.Max(int.MinValue, Math.Min(int.MaxValue, tx)), (int)Math.Max(int.MinValue, Math.Min(int.MaxValue, ty)));
             result["start"] = Point(run.Start.X, run.Start.Y);
             return FailWith("target_missed", "The child cursor is " + Math.Round(error, 1) + " px from the intended point (" + stopReason + "). Nothing else was sent.", result);

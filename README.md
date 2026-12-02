@@ -105,6 +105,16 @@ After the client reconnects, the agent sees the 15 `cua_*` tools. Have it `cua_u
 
 > "Take a screenshot of the desktop" → "wait until Notepad appears" → "click at (960, 540)"
 
+## Child-session troubleshooting
+
+- **Coordinate space.** Fast `cua_click` takes child-desktop `x,y` with or without `hwnd`. Use `cua_element_at` at that point to confirm the visible target. For a window-shot-relative point, include `hwnd` and the shot's positive `shotWidth` and `shotHeight`. Supplying either positive shot dimension selects image space. The other dimension defaults to the window's current visible frame. An overlapping window can cause `target_missed`.
+- **Elevated apps.** Windows UIPI can block helper-injected keys and clicks against higher-integrity apps, including elevated Task Manager. A known integrity mismatch returns `input_elevation_denied`. A plain Fast click with desktop `x,y` uses the RDP mouse sink and can reach some elevated windows. Secure UAC desktops and targets whose tokens cannot be read can still be unavailable to the tools.
+- **Input readback.** `cua_status.inputHealth` reports the latest helper cursor evidence, when available. Two nearby, substantial Human move attempts with room to travel and no readback progress report `input_degraded`. A confirmed Human move clears it. A helper restart resets its observations. The status describes the child injection lane and says nothing about the RDP mouse sink.
+- **Bridge reload.** The production bridge asks the host to close when its input stream ends. The child stays signed in. On `pip_down`, start `omo-pip-keep.exe` or call `cua_up`, then read `cua_status` for the current lease.
+- **Autostart and overlapping windows.** Logon-trigger scheduled tasks can run in a fresh child session. Always-on-top Task Manager and PowerToys dialogs can cover caption buttons. Check the desktop and the exact hit before clicking. The startup marker leaves scheduled tasks alone.
+- **Notepad session restore.** Windows 11 25H2 Notepad can reopen a prior session's unsaved documents as new windows with matching geometry. `cua_windows` titles can be truncated. Verify the actual document and topmost HWND through UI Automation or a screenshot before asserting content or acting on a look-alike window.
+- **Electron and Chromium.** If `cua_tree` still shows a sparse frame, use `cua_element_at` at a screenshot point or `cua_wait_for` with `kind:"text"` or `kind:"element"`.
+
 ## 🏗 How it works
 
 Three processes, one serial pipeline, strictly separated responsibilities:
