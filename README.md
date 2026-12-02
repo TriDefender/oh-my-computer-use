@@ -25,7 +25,7 @@ It packs an **isolated Windows child session** into an always-on-top mini window
 The window's title bar has a red kill switch. The moment something feels wrong, press it and mouse/keyboard control returns to you instantly.
 
 <div align="center">
-<img src="omo-pip/docs/architecture.svg" alt="Architecture diagram" width="640">
+<img src="docs/architecture.svg" alt="Architecture diagram" width="640">
 </div>
 
 ## ✨ Features
@@ -128,7 +128,7 @@ Your MCP client (opencode, etc.)
 - **Host** (`omo-pip-keep.exe`): the always-on-top mini window. Renders the child session's desktop via the RDP view; the kill switch, input shield and pointer marker all live here
 - **Helper** (`omo-pip-uia.exe`): a stateless worker that exists only inside the child session; handles UIA observation and screenshots, guarded by a session check
 
-See [omo-pip/docs/architecture.svg](omo-pip/docs/architecture.svg) for the full illustrated version.
+See [docs/architecture.svg](docs/architecture.svg) for the full illustrated version.
 
 ## 🧪 Testing
 
@@ -136,7 +136,11 @@ Development is guarded by an internal boundary-test network: per-tool schemas an
 
 ## 📦 Build from source
 
-All three targets are single-command C# compiles (the .NET Framework 4.x `csc.exe`):
+On Windows, run the following command in PowerShell from the repository root. The script uses the 64-bit .NET Framework compiler and writes five executables to `dist/`. Keep the executables together when running them.
+
+```powershell
+./scripts/build.ps1
+```
 
 | Artifact | Sources |
 |---|---|
@@ -146,14 +150,18 @@ All three targets are single-command C# compiles (the .NET Framework 4.x `csc.ex
 | `omo-pip-enable.exe` | `enable-child.cs` (single file, no extra references) |
 | `omo-pip-marker.exe` | `pip-marker.cs` (single file, no extra references) |
 
-Full compiler flags: [`.github/workflows/release.yml`](.github/workflows/release.yml) — the Release binaries are built by exactly that workflow.
+The [release workflow](.github/workflows/release.yml) uses the same [build script](scripts/build.ps1).
 
 ## 📁 Repository layout
 
 ```
-omo-pip/       the mini-window control system: sources + architecture docs
-omo-vd-mcp/    virtual-desktop MCP integration base (placeholder; implementation lives in a worktree)
-.github/       release workflow (manual dispatch; builds and publishes the five binaries)
+omo-pip/             Source files for the Windows host, MCP bridge, and helpers
+docs/                Architecture diagram and printable HTML view
+scripts/             PowerShell build script shared with the release workflow
+tools/diagnostics/   Standalone Windows diagnostics
+tools/experimental/  Experimental native bootstrap source
+.github/workflows/   GitHub Actions release workflow
+dist/                Local build output (generated)
 ```
 
 ## 📄 License

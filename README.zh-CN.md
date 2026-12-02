@@ -25,7 +25,7 @@
 小窗顶栏有一个红色切断按钮。任何时候你觉得不对劲，按一下，鼠标键盘控制权立刻回到你手里。
 
 <div align="center">
-<img src="omo-pip/docs/architecture.svg" alt="架构图" width="640">
+<img src="docs/architecture.svg" alt="架构图" width="640">
 </div>
 
 ## ✨ 特性
@@ -127,7 +127,7 @@
 - **host**（`omo-pip-keep.exe`）：置顶小窗本体。RDP 视图渲染子会话桌面，切断按钮、输入盾、指针标记都住在这里
 - **helper**（`omo-pip-uia.exe`）：只存在于子会话中的无状态工人，负责 UIA 观察与截图，带会话守卫
 
-更完整的图文版见 [omo-pip/docs/architecture.svg](omo-pip/docs/architecture.svg)。
+更完整的图文版见 [docs/architecture.svg](docs/architecture.svg)。
 
 ## 🧪 测试
 
@@ -135,7 +135,11 @@
 
 ## 📦 从源码构建
 
-三个目标都是单文件 C# 编译（.NET Framework 4.x 的 `csc.exe`）：
+在 Windows 上，从仓库根目录打开 PowerShell 并运行以下命令。脚本使用 64 位 .NET Framework 编译器，将五个可执行文件写入 `dist/`。运行时请将这些文件放在同一目录。
+
+```powershell
+./scripts/build.ps1
+```
 
 | 产物 | 源文件 |
 |---|---|
@@ -145,14 +149,18 @@
 | `omo-pip-enable.exe` | `enable-child.cs`（单文件，无额外引用） |
 | `omo-pip-marker.exe` | `pip-marker.cs`（单文件，无额外引用） |
 
-完整编译参数见 [`.github/workflows/release.yml`](.github/workflows/release.yml)——Releases 里的二进制就是这份 workflow 构建的。
+[发布工作流](.github/workflows/release.yml)使用同一份[构建脚本](scripts/build.ps1)。
 
 ## 📁 仓库布局
 
 ```
-omo-pip/       小窗控制系统：源码 + 架构文档
-omo-vd-mcp/    虚拟桌面 MCP 集成基座（占位，实现经 worktree 落地）
-.github/       Release 工作流（手动触发，构建并发布五件套）
+omo-pip/             Windows 宿主、MCP 桥和辅助程序的源码
+docs/                架构图及可打印的 HTML 页面
+scripts/             本地构建和发布工作流共用的 PowerShell 脚本
+tools/diagnostics/   独立的 Windows 诊断工具
+tools/experimental/  实验性原生启动代码
+.github/workflows/   GitHub Actions 发布工作流
+dist/                自动生成的本地构建产物
 ```
 
 ## 📄 License

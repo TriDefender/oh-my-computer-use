@@ -1,14 +1,11 @@
+# Build outputs
+/dist/
 *.exe
 *.dll
 *.pdb
-*.png
 *.log
-omo-vd-mcp/bin/
-omo-vd-mcp/qa/t3/
-omo-vd-mcp/qa/t4/
-omo-vd-mcp/qa/*-out.txt
-omo-vd-mcp-wt/
 
-.omo/
-omo-pip/qa/
-omo-vd-mcp/qa/
+# Local development files
+/.omo/
+/omo-pip/qa/
+/omo-pip/docs/architecture.png
