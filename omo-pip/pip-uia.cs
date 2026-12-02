@@ -18,6 +18,7 @@ internal static class PipUia
     private const int MaxNodes = 160;
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
     private static int nodes;
+    private static int treeFallbacks;
 
     // The standard UIA control types keyed by their plain name ("Button"); the
     // lookup also accepts the "ControlType_Button"/"ControlType.Button" spellings
@@ -41,6 +42,27 @@ internal static class PipUia
 
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, uint attribute, out Rect rect, int size);
+
+    private static Rect VisibleFrame(IntPtr hwnd, Rect native)
+    {
+        Rect visible;
+        // DWMWA_EXTENDED_FRAME_BOUNDS is in physical desktop pixels.
+        if (DwmGetWindowAttribute(hwnd, 9, out visible, Marshal.SizeOf(typeof(Rect))) != 0)
+            return native;
+        return CropFrame(native, visible);
+    }
+
+    private static Rect CropFrame(Rect native, Rect visible)
+    {
+        Rect intersection = new Rect {
+            Left = Math.Max(native.Left, visible.Left), Top = Math.Max(native.Top, visible.Top),
+            Right = Math.Min(native.Right, visible.Right), Bottom = Math.Min(native.Bottom, visible.Bottom)
+        };
+        return intersection.Right > intersection.Left && intersection.Bottom > intersection.Top ? intersection : native;
+    }
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
@@ -300,15 +322,17 @@ internal static class PipUia
                 }
                 return Ok(RelMove(cmd));
             }
-            if (name == "clip")
+            if (name == "clip" || name == "clip_verify" || name == "keyboard" || name == "window_click")
             {
-                // Sets this child session's clipboard so the host can paste
-                // non-ASCII text; guarded like the other child-session commands.
+                // These commands act only in the selected child session.
                 string guard = ChildSessionGuard(cmd);
                 if (guard != null)
                 {
                     return Fail("not_child_session", guard);
                 }
+                if (name == "keyboard") return Keyboard(cmd);
+                if (name == "window_click") return WindowClick(cmd);
+                if (name == "clip_verify") return VerifyPaste(Str(cmd, "token"));
                 return Ok(ClipSet(Str(cmd, "text")));
             }
             return Fail("unknown_cmd", name);
@@ -348,10 +372,21 @@ internal static class PipUia
         public IntPtr Extra;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KeyboardInput
+    {
+        public ushort Vk;
+        public ushort Scan;
+        public uint Flags;
+        public uint Time;
+        public IntPtr Extra;
+    }
+
     [StructLayout(LayoutKind.Explicit)]
     private struct InputUnion
     {
         [FieldOffset(0)] public MouseInput Mouse;
+        [FieldOffset(0)] public KeyboardInput Keyboard;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -367,7 +402,195 @@ internal static class PipUia
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool PeekNamedPipe(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, IntPtr buffer, uint length, IntPtr read, out uint available, IntPtr left);
 
+    [DllImport("user32.dll")]
+    private static extern bool SetCursorPos(int x, int y);
+
+    private static string WindowClick(Dictionary<string, object> cmd)
+    {
+        IntPtr window = Hwnd(cmd);
+        if (!IsWindow(window)) return Fail("window_not_found", "Window was not found.");
+        int x = Int(cmd, "x", int.MinValue), y = Int(cmd, "y", int.MinValue);
+        int button = Int(cmd, "button", -1);
+        if (!InVirtualScreen(x, y, GetSystemMetrics(76), GetSystemMetrics(77),
+            GetSystemMetrics(78), GetSystemMetrics(79)) || button < 0 || button > 2)
+            return Fail("invalid_argument", "Invalid window click point or button.");
+        NativePoint point = new NativePoint { X = x, Y = y };
+        if (!HitsWindow(point, window))
+            return Fail("target_missed", "The target window is covered or has moved. Take a new window screenshot.");
+        if (ClientGone() || ChildSessionGuard(cmd) != null || !SetCursorPos(x, y) || Pos() != new Point(x, y))
+            return Fail("input_refused", "The child desktop refused positioning for the window click.");
+
+        uint down = button == 0 ? 0x0002u : button == 1 ? 0x0008u : 0x0020u;
+        Input[] events = new Input[2];
+        events[0].Union.Mouse.Flags = down;
+        events[1].Union.Mouse.Flags = down << 1;
+        if (ClientGone() || ChildSessionGuard(cmd) != null || !HitsWindow(point, window))
+            return Fail("input_refused", "The click destination changed before delivery.");
+        int size = Marshal.SizeOf(typeof(Input));
+        uint sent = SendInput(2, events, size);
+        if (sent == 2) return Ok(new Dictionary<string, object> { { "sent", sent } });
+        if (sent == 1 && ChildSessionGuard(cmd) == null) SendInput(1, new[] { events[1] }, size);
+        return Fail(sent == 0 ? "input_refused" : "input_partial", "The child desktop did not accept the complete window click.");
+    }
+
+    private static bool HitsWindow(NativePoint point, IntPtr window)
+    {
+        IntPtr hit = WindowFromPoint(point);
+        IntPtr root = GetAncestor(window, GaRoot);
+        return root != IntPtr.Zero && hit != IntPtr.Zero && GetAncestor(hit, GaRoot) == root;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKey(uint code, uint mapType);
+
+    private static Input KeyEvent(int signedCode, bool unicode)
+    {
+        int code = Math.Abs(signedCode);
+        Input input = new Input { Type = 1 };
+        KeyboardInput key = new KeyboardInput();
+        if (unicode)
+        {
+            key.Scan = (ushort)(code - 1);
+            key.Flags = 4; // KEYEVENTF_UNICODE
+        }
+        else
+        {
+            key.Vk = (ushort)code;
+            if ((MapVirtualKey((uint)code, 4) & 0xFF00) == 0xE000) key.Flags = 1;
+        }
+        if (signedCode < 0) key.Flags |= 2; // KEYEVENTF_KEYUP
+        input.Union.Keyboard = key;
+        return input;
+    }
+
+    private static string WindowClass(IntPtr window)
+    {
+        StringBuilder cls = new StringBuilder(256);
+        GetClassName(window, cls, cls.Capacity);
+        return cls.ToString();
+    }
+
+    private static string Keyboard(Dictionary<string, object> cmd)
+    {
+        object raw;
+        object[] events = cmd.TryGetValue("events", out raw) ? raw as object[] : null;
+        bool unicode = cmd.TryGetValue("unicode", out raw) && raw is bool && (bool)raw;
+        if (events == null || events.Length == 0 || events.Length > 16)
+            return Fail("input_refused", "Invalid keyboard batch.");
+        int max = unicode ? 65536 : 254;
+        Input[] input = new Input[events.Length];
+        for (int i = 0; i < events.Length; i++)
+        {
+            if (!(events[i] is int) || (int)events[i] == 0 || (int)events[i] < -max || (int)events[i] > max)
+                return Fail("input_refused", "Invalid keyboard event.");
+            input[i] = KeyEvent((int)events[i], unicode);
+        }
+        if (cmd.ContainsKey("focusHwnd"))
+        {
+            IntPtr foreground = GetForegroundWindow();
+            uint pid;
+            uint thread = GetWindowThreadProcessId(foreground, out pid);
+            GuiThreadInfo gui = new GuiThreadInfo { Size = Marshal.SizeOf(typeof(GuiThreadInfo)) };
+            if (Int(cmd, "helperPid", 0) != Process.GetCurrentProcess().Id ||
+                foreground.ToInt64().ToString(CultureInfo.InvariantCulture) != Str(cmd, "foregroundHwnd") ||
+                pid != Int(cmd, "foregroundPid", 0) || thread != Int(cmd, "foregroundThread", 0) ||
+                !GetGUIThreadInfo(thread, ref gui) ||
+                GetDlgCtrlID(gui.Focus) != Int(cmd, "focusCtrlId", 0) ||
+                WindowClass(gui.Focus) != Str(cmd, "focusClass") ||
+                gui.Focus.ToInt64().ToString(CultureInfo.InvariantCulture) != Str(cmd, "focusHwnd"))
+                return Fail("focus_changed", "Child keyboard focus changed before delivery.");
+        }
+        string token = Str(cmd, "pasteToken");
+        if (token.Length > 0)
+        {
+            AutomationElement focus = Property(delegate { return AutomationElement.FocusedElement; }, null);
+            if (token != pasteToken || pasteSent || GetForegroundWindow() != pasteWindow ||
+                GetClipboardSequenceNumber() != pasteSequence || (pasteControl != null && !pasteControl.Equals(focus)))
+                return Fail("paste_unverified", "The child clipboard or focus changed before Ctrl+V.");
+        }
+        if (ChildSessionGuard(cmd) != null || ClientGone())
+            return Fail("input_refused", "The child session changed before keyboard delivery.");
+        int size = Marshal.SizeOf(typeof(Input));
+        uint sent = SendInput((uint)input.Length, input, size);
+        if (token.Length > 0 && sent > 0) pasteSent = true;
+        if (sent == input.Length) return Ok(new Dictionary<string, object> { { "sent", sent } });
+        if (sent == 0) return Fail("input_refused", "The child desktop refused keyboard input.");
+
+        // Release a partially accepted batch without repeating its presses.
+        List<int> held = new List<int>();
+        for (int i = 0; i < sent; i++)
+        {
+            int code = (int)events[i];
+            if (code > 0) held.Add(code);
+            else held.Remove(-code);
+        }
+        held.Reverse();
+        Input[] releases = held.ConvertAll(delegate(int code) { return KeyEvent(-code, unicode); }).ToArray();
+        if (releases.Length > 0 && ChildSessionGuard(cmd) == null)
+            SendInput((uint)releases.Length, releases, size);
+        return Fail("input_partial", "The child desktop accepted only part of the keyboard batch.");
+    }
+
     // ---- child clipboard ---------------------------------------------------------
+
+    private static string pasteToken;
+    private static string pasteText;
+    private static string pasteBefore;
+    private static bool pasteSent;
+    private static IntPtr pasteWindow;
+    private static AutomationElement pasteControl;
+    private static uint pasteSequence;
+
+    [DllImport("user32.dll")]
+    private static extern uint GetClipboardSequenceNumber();
+
+    private static string ReadPasteValue(AutomationElement element)
+    {
+        if (element == null || Property(delegate { return element.Current.IsPassword; }, true)) return null;
+        object pattern;
+        if (element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
+            return ((ValuePattern)pattern).Current.Value;
+        if (element.TryGetCurrentPattern(TextPattern.Pattern, out pattern))
+            return ((TextPattern)pattern).DocumentRange.GetText(65536);
+        return null;
+    }
+
+    private static bool PasteChanged(string before, string after, string text)
+    {
+        if (before == null || after == null || before == after) return false;
+        text = text.Replace("\r\n", "\n");
+        before = before.Replace("\r\n", "\n");
+        after = after.Replace("\r\n", "\n");
+        // An unchanged pre-existing occurrence is not evidence of insertion.
+        int start = 0;
+        while (start < before.Length && start < after.Length && before[start] == after[start]) start++;
+        int oldEnd = before.Length, newEnd = after.Length;
+        while (oldEnd > start && newEnd > start && before[oldEnd - 1] == after[newEnd - 1])
+        {
+            oldEnd--;
+            newEnd--;
+        }
+        // A shared prefix/suffix may contain part of the newly inserted text.
+        if (newEnd == start) return false;
+        int match = after.IndexOf(text, Math.Max(0, start - text.Length + 1), StringComparison.Ordinal);
+        return match >= 0 && match < newEnd;
+    }
+
+    private static string VerifyPaste(string token)
+    {
+        if (token == pasteToken && pasteSent && pasteBefore != null && GetForegroundWindow() == pasteWindow)
+        {
+            AutomationElement focus = Property(delegate { return AutomationElement.FocusedElement; }, null);
+            string after = focus != null && focus.Equals(pasteControl)
+                ? Property(delegate { return ReadPasteValue(focus); }, null) : null;
+            if (PasteChanged(pasteBefore, after, pasteText))
+            {
+                pasteBefore = null;
+                return Ok(new Dictionary<string, object> { { "verified", true } });
+            }
+        }
+        return Fail("paste_unverified", "The focused control has not confirmed the paste.");
+    }
 
     private const uint ClipUnicodeFormat = 13; // CF_UNICODETEXT
     private const uint ClipMoveable = 0x0002;  // GMEM_MOVEABLE
@@ -420,20 +643,33 @@ internal static class PipUia
         {
             GlobalUnlock(allocated);
         }
+        // EmptyClipboard needs a real owner for SetClipboardData. This
+        // window only exists while writing the eagerly rendered format.
+        var owner = new System.Windows.Forms.NativeWindow();
+        try
+        {
+            owner.CreateHandle(new System.Windows.Forms.CreateParams { Parent = new IntPtr(-3) });
+        }
+        catch
+        {
+            GlobalFree(allocated);
+            throw;
+        }
         bool opened = false;
         for (int attempt = 0; attempt < 20 && !opened; attempt++)
         {
-            opened = OpenClipboard(IntPtr.Zero);
+            opened = OpenClipboard(owner.Handle);
             if (!opened) Thread.Sleep(25);
         }
         if (!opened)
         {
             GlobalFree(allocated);
-            throw new InvalidOperationException("OpenClipboard failed: " + Marshal.GetLastWin32Error());
+            owner.DestroyHandle();
+            throw new InvalidOperationException("OpenClipboard failed");
         }
         try
         {
-            EmptyClipboard();
+            if (!EmptyClipboard()) throw new InvalidOperationException("EmptyClipboard failed: " + Marshal.GetLastWin32Error());
             if (SetClipboardData(ClipUnicodeFormat, allocated) == IntPtr.Zero)
             {
                 throw new InvalidOperationException("SetClipboardData failed: " + Marshal.GetLastWin32Error());
@@ -442,10 +678,19 @@ internal static class PipUia
         }
         finally
         {
+            pasteSequence = GetClipboardSequenceNumber();
             CloseClipboard();
+            owner.DestroyHandle();
             if (allocated != IntPtr.Zero) GlobalFree(allocated);
         }
         Dictionary<string, object> result = new Dictionary<string, object>();
+        pasteSent = false;
+        pasteToken = Guid.NewGuid().ToString("N");
+        pasteText = text;
+        pasteWindow = GetForegroundWindow();
+        pasteControl = Property(delegate { return AutomationElement.FocusedElement; }, null);
+        pasteBefore = Property(delegate { return ReadPasteValue(pasteControl); }, null);
+        result["token"] = pasteToken;
         result["length"] = text.Length;
         return result;
     }
@@ -637,6 +882,7 @@ internal static class PipUia
             {
                 return true;
             }
+            rect = VisibleFrame(hwnd, rect);
             int w = rect.Right - rect.Left;
             int h = rect.Bottom - rect.Top;
             if (w < 40 || h < 40)
@@ -684,6 +930,7 @@ internal static class PipUia
         {
             throw new InvalidOperationException("window not found");
         }
+        rect = VisibleFrame(hwnd, rect);
         Dictionary<string, object> item = new Dictionary<string, object>();
         item["hwnd"] = hwnd.ToInt64();
         item["x"] = rect.Left;
@@ -726,8 +973,11 @@ internal static class PipUia
             depth = 6;
         }
         nodes = 0;
+        treeFallbacks = 0;
         bool incomplete = false;
         Dictionary<string, object> tree = Walk(root, depth, ref incomplete);
+        List<object> children = (List<object>)tree["children"];
+        if (PaneShell(children)) AppendTreeFallback(root, children, ref incomplete, true);
         tree["hwnd"] = hwnd.ToInt64();
         tree["truncated"] = incomplete || nodes >= MaxNodes;
         return Ok(tree);
@@ -767,8 +1017,56 @@ internal static class PipUia
                 }
             }
         }
+        if (depth > 0 && type == ControlType.Pane && PaneShell(children))
+            AppendTreeFallback(element, children, ref incomplete);
         node["children"] = children;
         return node;
+    }
+
+    private static bool PaneShell(List<object> children)
+    {
+        foreach (Dictionary<string, object> child in children)
+        {
+            if (!Equals(child["type"], ControlType.Pane.ProgrammaticName) ||
+                !PaneShell((List<object>)child["children"])) return false;
+        }
+        return true;
+    }
+
+    // Descendant queries can cross some Chromium provider boundaries that
+    // repeated child queries cannot. Recovered controls are flat leaves
+    // because this query does not establish their parent chain.
+    private static void AppendTreeFallback(AutomationElement element, List<object> children, ref bool incomplete, bool root = false)
+    {
+        if (nodes >= MaxNodes) return;
+        if (!root && ++treeFallbacks > 8)
+        {
+            incomplete = true;
+            return;
+        }
+        AutomationElementCollection found = Property(delegate
+        {
+            return element.FindAll(TreeScope.Descendants,
+                new NotCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Pane)));
+        }, null);
+        if (found == null)
+        {
+            incomplete = true;
+            return;
+        }
+        for (int i = 0; i < found.Count && i < MaxNodes && nodes < MaxNodes; i++)
+        {
+            AutomationElement child = Property(delegate { return found[i]; }, null);
+            if (child == null)
+            {
+                incomplete = true;
+                continue;
+            }
+            Dictionary<string, object> recovered = Walk(child, 0, ref incomplete);
+            recovered["recoveredDescendant"] = true;
+            children.Add(recovered);
+        }
+        if (found.Count > MaxNodes) incomplete = true;
     }
 
     // ---- shared UIA element dict --------------------------------------------------
@@ -902,7 +1200,8 @@ internal static class PipUia
         {
             throw new InvalidOperationException("window has no size");
         }
-        rect = new Rectangle(native.Left, native.Top, w, h);
+        Rect visible = VisibleFrame(hwnd, native);
+        rect = new Rectangle(visible.Left, visible.Top, visible.Right - visible.Left, visible.Bottom - visible.Top);
         // Native pixels only: the process is DPI aware, so GetWindowRect is already physical size.
         // Nothing is written to disk; the PNG travels as base64 inside the reply.
         Bitmap bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb);
@@ -926,7 +1225,11 @@ internal static class PipUia
                     throw new InvalidOperationException("PrintWindow failed for window " + hwnd.ToInt64());
                 }
             }
-            return bmp;
+            Rectangle crop = new Rectangle(rect.Left - native.Left, rect.Top - native.Top, rect.Width, rect.Height);
+            if (crop.X == 0 && crop.Y == 0 && crop.Width == w && crop.Height == h) return bmp;
+            Bitmap cropped = bmp.Clone(crop, PixelFormat.Format24bppRgb);
+            bmp.Dispose();
+            return cropped;
         }
         catch (Exception)
         {
@@ -1070,6 +1373,7 @@ internal static class PipUia
         item["focusHwnd"] = focus.ToInt64();
         item["focusClass"] = focusClass;
         item["focusCtrlId"] = focusCtrlId;
+        item["focusQuerySucceeded"] = guiRead;
         item["focusResolved"] = guiRead && focus != IntPtr.Zero && focus != foreground;
         return item;
     }
@@ -1080,6 +1384,11 @@ internal static class PipUia
     // Screenshot uses - SM_XVIRTUALSCREEN.. can start negative with a monitor
     // left of the primary, so origin 0,0 is never assumed. A point outside it is
     // invalid_point, never uia_error.
+    private static bool InVirtualScreen(int x, int y, int left, int top, int width, int height)
+    {
+        return x >= left && x < (long)left + width && y >= top && y < (long)top + height;
+    }
+
     private static string ElementAt(Dictionary<string, object> cmd)
     {
         object xValue;
@@ -1103,7 +1412,7 @@ internal static class PipUia
         int virtualY = GetSystemMetrics(77);
         int virtualW = GetSystemMetrics(78);
         int virtualH = GetSystemMetrics(79);
-        if (x < virtualX || x >= virtualX + virtualW || y < virtualY || y >= virtualY + virtualH)
+        if (!InVirtualScreen(x, y, virtualX, virtualY, virtualW, virtualH))
         {
             return Fail("invalid_point", "point " + x + "," + y + " outside virtual screen " + virtualX + "," + virtualY + " " + virtualW + "x" + virtualH);
         }

@@ -73,6 +73,7 @@ internal sealed partial class PipForm
         public string Lease;
         public ActionContext Context;
         public RealCursor Start;
+        public RealCursor LastFocus;
         // Before a press the foreground window must be the captured one. A
         // press may itself activate a window, so after it the focus is only
         // reported, not enforced (session, console, helper and lease still are).
@@ -119,13 +120,15 @@ internal sealed partial class PipForm
         // focus as they are NOW (short helper read, no helper start).
         public string InTurnProblem()
         {
-            return Form.DestinationProblem(Context, StrictFocus, InTurnHelperMs, false);
+            return Form.DestinationProblem(Context, StrictFocus, InTurnHelperMs, false, RecordFocus);
         }
+
+        private void RecordFocus(RealCursor focus) { LastFocus = focus; }
 
         // Null while the action may continue; else the StopCodes code.
         public string Code()
         {
-            string stop = Form.HumanCancelReason(Lease) ?? Form.DestinationProblem(Context, StrictFocus, 4000, true);
+            string stop = Form.HumanCancelReason(Lease) ?? Form.DestinationProblem(Context, StrictFocus, 4000, true, RecordFocus);
             if (stop != null) return stop;
             return Form.OnUi(delegate { return Form.RejectCode(Lease); });
         }

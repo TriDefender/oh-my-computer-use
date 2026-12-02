@@ -82,60 +82,8 @@ internal static class PipIpc
 
 internal static class PipInput
 {
-    internal const int WmMousemove = 0x0200;
-    internal const int WmLbuttondown = 0x0201;
-    internal const int WmLbuttonup = 0x0202;
-    internal const int WmRbuttondown = 0x0204;
-    internal const int WmRbuttonup = 0x0205;
-    internal const int WmMousewheel = 0x020A;
-    internal const int WmKeydown = 0x0100;
-    internal const int WmKeyup = 0x0101;
-    internal const int WmChar = 0x0102;
-    internal const int VkControl = 0x11;
-    internal const int VkMenu = 0x12;
-    internal const int VkShift = 0x10;
-    internal const int VkLwin = 0x5B;
-
-    [DllImport("user32.dll")]
-    internal static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
-
     [DllImport("user32.dll")]
     internal static extern uint MapVirtualKey(uint code, uint mapType);
-
-    [DllImport("user32.dll")]
-    internal static extern IntPtr ChildWindowFromPoint(IntPtr hwnd, Point point);
-
-    [DllImport("user32.dll")]
-    internal static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
-
-    [DllImport("user32.dll")]
-    internal static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
-
-    [DllImport("user32.dll")]
-    internal static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
-
-    internal struct Rect
-    {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
-    }
-
-    internal static IntPtr PackPoint(int x, int y)
-    {
-        return (IntPtr)((y << 16) | (x & 0xFFFF));
-    }
-
-    internal static IntPtr Target(Control rdp, int x, int y)
-    {
-        IntPtr child = ChildWindowFromPoint(rdp.Handle, new Point(x, y));
-        if (child == IntPtr.Zero || child == rdp.Handle)
-        {
-            return rdp.Handle;
-        }
-        return child;
-    }
 }
 
 internal static class PipJson

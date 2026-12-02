@@ -285,7 +285,7 @@ internal sealed partial class PipForm
                 run = HumanRun.Begin(this, lease, start, out notCaptured);
                 if (run == null)
                 {
-                    failure = notCaptured;
+                    failure = DragFocusFailure(notCaptured, start);
                 }
                 else
                 {
@@ -315,7 +315,7 @@ internal sealed partial class PipForm
                     });
                     if (refused != null)
                     {
-                        failure = refused;
+                        failure = DragFocusFailure(refused, run.LastFocus);
                     }
                     else
                     {
@@ -335,7 +335,11 @@ internal sealed partial class PipForm
                             RealCursor stepEnd;
                             Dictionary<string, object> travel;
                             failure = Travel(run, stepX - last.X, stepY - last.Y, HumanDragStepSends, 10, out stepEnd, out travel);
-                            if (failure != null) break;
+                            if (failure != null)
+                            {
+                                failure = DragFocusFailure(failure, run.LastFocus);
+                                break;
+                            }
                             last = stepEnd;
                             lastTravel = travel;
                             done = i;
@@ -463,6 +467,17 @@ internal sealed partial class PipForm
             return FailWith("target_missed", "The drag ended " + Math.Round(error, 1) + " px short of the intended point. The button was released there.", miss);
         }
         return PipJson.Ok(result);
+    }
+
+    private static string DragFocusFailure(string failure, RealCursor cursor)
+    {
+        Dictionary<string, object> reply = ParseReply(failure);
+        if (cursor == null || !cursor.ForegroundKnown || !cursor.FocusQuerySucceeded || cursor.FocusResolved ||
+            reply == null || PipJson.String(reply, "code", "") != StopCodes.FocusUnverified) return failure;
+        reply["reason"] = "focus_hwnd_unresolvable_class";
+        if (!string.IsNullOrEmpty(cursor.FocusClass)) reply["focusClass"] = cursor.FocusClass;
+        reply["hint"] = "Use a Fast-mode drag or Shift+arrow keys for text selection.";
+        return PipJson.Of(reply);
     }
 
     private string ParseDragPlan(Dictionary<string, object> cmd, out PipDragPlan plan)

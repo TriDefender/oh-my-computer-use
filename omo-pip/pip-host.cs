@@ -946,12 +946,11 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
             int count = offset == text.Length ? 0 :
                 (char.IsSurrogatePair(text, offset) ? 2 : 1);
             string part = text.Substring(offset, count);
-            string failure = (string)Invoke(new Func<string>(delegate
+            string failure = OnUi(delegate
             {
                 string denied = RejectInput(lease);
-                if (denied == null) SendText(part);
-                return denied;
-            }));
+                return denied ?? SendText(part);
+            });
             if (failure != null) return failure;
             offset += count;
             if (offset < text.Length) Thread.Sleep(12);
@@ -959,41 +958,37 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         return PipJson.Ok(new Dictionary<string, object> { { "length", text.Length } });
     }
 
-    // The clipboard route: the helper (inside the child session) sets the
-    // child clipboard and acknowledges, and only then Ctrl+V goes out on the
-    // same lease-checked UI path as the fast keys. The host clipboard is
-    // never touched, and the acknowledgement removes the redirect race: a
-    // paste can only start after the child clipboard holds this text. With
-    // no helper the request falls back to the keystroke route - the old
-    // behavior is better than a dead end.
     private string PasteText(string text, string lease)
     {
-        Dictionary<string, object> clip = new Dictionary<string, object>();
-        clip["cmd"] = "clip";
-        clip["text"] = text;
-        string reply = AskHelper(PipJson.Of(clip), 8000, true, false);
-        Dictionary<string, object> parsed = ParseReply(reply);
-        if (parsed == null || !IsTrue(parsed, "ok"))
+        Dictionary<string, object> clip = new Dictionary<string, object> { { "cmd", "clip" }, { "text", text } };
+        Dictionary<string, object> parsed = ParseReply(AskHelper(PipJson.Of(clip), 8000, true, false));
+        if (parsed == null || !IsTrue(parsed, "ok")) return KeystrokeType(text, lease);
+
+        Dictionary<string, object> prepared = parsed["result"] as Dictionary<string, object>;
+        string token = prepared == null ? "" : PipJson.String(prepared, "token", "");
+        if (token.Length == 0) return PipJson.Fail("paste_unverified", "Restart the child helper to enable paste verification.");
+        string failure = OnUi(delegate
         {
-            return KeystrokeType(text, lease);
-        }
-        string denied = (string)Invoke(new Func<string>(delegate
+            string denied = RejectInput(lease);
+            if (denied != null) return denied;
+            return KeyboardReply(new[] { 0x11, 0x56, -0x56, -0x11 }, false, token, null);
+        });
+        if (failure != null) return failure;
+
+        // Poll off the UI thread. A timeout is ambiguous, so never repeat Ctrl+V.
+        string verify = PipJson.Of(new Dictionary<string, object> { { "cmd", "clip_verify" }, { "token", token } });
+        Stopwatch clock = Stopwatch.StartNew();
+        do
         {
-            string problem = RejectInput(lease);
-            if (problem == null)
+            parsed = ParseReply(AskHelper(verify, 180, false, false));
+            if (parsed != null && IsTrue(parsed, "ok"))
             {
-                SendScan(0x11, true); // Ctrl down
-                SendScan(0x56, true); // V down
-                SendScan(0x56, false);
-                SendScan(0x11, false);
+                return PipJson.Ok(new Dictionary<string, object>
+                    { { "length", text.Length }, { "via", "clipboard" }, { "verified", true } });
             }
-            return problem;
-        }));
-        if (denied != null) return denied;
-        Dictionary<string, object> result = new Dictionary<string, object>();
-        result["length"] = text.Length;
-        result["via"] = "clipboard";
-        return PipJson.Ok(result);
+            Thread.Sleep(30);
+        } while (clock.ElapsedMilliseconds < 650);
+        return PipJson.Fail("paste_unverified", "The focused control did not confirm the paste. Inspect it before retrying.");
     }
 
     internal void SetStatus(string text)
@@ -1028,16 +1023,27 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
             // rather than fall back to the desktop point.
             return PipJson.Fail("invalid_argument", ex.GetBaseException().Message);
         }
-        if (!ToWindow)
+        if (ToWindow)
         {
-            try
-            {
-                ToDesktop(x, y, out dx, out dy);
-            }
-            catch (Exception ex)
-            {
-                return PipJson.Fail("invalid_argument", ex.GetBaseException().Message);
-            }
+            // Window-shot points are native child pixels, including the caption.
+            // Let the child desktop perform the non-client or app hit test.
+            var request = new Dictionary<string, object> {
+                { "cmd", "window_click" }, { "hwnd", cmd["hwnd"] },
+                { "x", dx }, { "y", dy }, { "button", buttonType }
+            };
+            Dictionary<string, object> reply = ParseReply(AskHelper(PipJson.Of(request), 500, false, false));
+            if (reply == null) return PipJson.Fail("input_sink_dead", "The child did not confirm the window click.");
+            if (!IsTrue(reply, "ok")) return PipJson.Of(reply);
+            MarkRealPointer((int)dx, (int)dy);
+            return PipJson.Ok(PointResult(cmd, dx, dy));
+        }
+        try
+        {
+            ToDesktop(x, y, out dx, out dy);
+        }
+        catch (Exception ex)
+        {
+            return PipJson.Fail("invalid_argument", ex.GetBaseException().Message);
         }
         MoveAgentPointer(dx, dy);
         Input(delegate(IMsRdpInputSink sink) { return sink.SendMouseButtonEvent(buttonType, -1, dx, dy); }, "down");
@@ -1073,14 +1079,16 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         return PipJson.FailReason(StopCodes.NotConnected, message, connectionReason);
     }
 
-    private void SendText(string text)
+    private string SendText(string text)
     {
+        if (text.Length == 0) return null;
+        int[] events = new int[text.Length * 2];
         for (int i = 0; i < text.Length; i++)
         {
-            ushort code = text[i];
-            Input(delegate(IMsRdpInputSink sink) { return sink.SendKeyboardEvent(1, code, 0, 0, 0); }, "unicode-down");
-            Input(delegate(IMsRdpInputSink sink) { return sink.SendKeyboardEvent(1, code, -1, 0, 0); }, "unicode-up");
+            events[2 * i] = text[i] + 1;
+            events[2 * i + 1] = -events[2 * i];
         }
+        return KeyboardReply(events, true, null, null);
     }
 
     private string DoKey(Dictionary<string, object> cmd)
@@ -1094,10 +1102,11 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
             return PipJson.Fail("invalid_argument", problem);
         }
         KeyChord chord = request.Chord();
-        for (int i = 0; i < chord.Steps.Count; i++)
-        {
-            SendScan(chord.Steps[i].Vk, chord.Steps[i].Down);
-        }
+        int[] events = new int[chord.Steps.Count];
+        for (int i = 0; i < events.Length; i++)
+            events[i] = chord.Steps[i].Down ? chord.Steps[i].Vk : -chord.Steps[i].Vk;
+        string failure = KeyboardReply(events, false, null, null);
+        if (failure != null) return failure;
         Dictionary<string, object> result = new Dictionary<string, object>();
         result["vk"] = request.Vk;
         return PipJson.Ok(result);
@@ -1191,14 +1200,57 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         return point;
     }
 
+    // Keyboard input goes to the active input desktop inside the child session.
+    // The RDP surface and its pointer position are only relevant to mouse input.
+    private string KeyboardReply(int[] events, bool unicode, string pasteToken, ActionContext focus)
+    {
+        Dictionary<string, object> request = new Dictionary<string, object>
+            { { "cmd", "keyboard" }, { "events", events }, { "unicode", unicode } };
+        if (pasteToken != null) request["pasteToken"] = pasteToken;
+        if (focus != null)
+        {
+            request["foregroundHwnd"] = focus.Foreground;
+            request["focusHwnd"] = focus.FocusHwnd;
+            request["helperPid"] = focus.HelperPid;
+            request["foregroundPid"] = focus.ForegroundPid;
+            request["foregroundThread"] = focus.ForegroundThread;
+            request["focusClass"] = focus.FocusClass;
+            request["focusCtrlId"] = focus.FocusCtrlId;
+        }
+        Dictionary<string, object> reply = ParseReply(AskHelper(PipJson.Of(request), 500, holdContext == null && pasteToken == null && events[0] > 0, false));
+        object raw;
+        if (reply != null && IsTrue(reply, "ok") && reply.TryGetValue("result", out raw))
+        {
+            Dictionary<string, object> result = raw as Dictionary<string, object>;
+            if (result != null && PipJson.Int(result, "sent", 0) == events.Length) return null;
+        }
+        string code = reply == null ? "" : PipJson.String(reply, "code", "");
+        if (code == "input_refused" || code == "focus_changed" || code == "paste_unverified")
+            return PipJson.Of(reply);
+        return PipJson.Fail("input_sink_dead", "The child keyboard transport did not confirm input. Inspect the target before retrying.");
+    }
+
+    private void SendChildKey(int code, bool unicode, bool down)
+    {
+        string failure = KeyboardReply(new[] { down ? code : -code }, unicode, null, down ? holdContext : null);
+        if (failure == null) return;
+        string reason = PipJson.String(ParseReply(failure), "code", "");
+        if (reason == "input_refused" || reason == "focus_changed") throw new InvalidOperationException(failure);
+        throw new IOException(failure);
+    }
+
     // UI thread. Tracks what is held so a cut can release it.
     private void SendScan(int vk, bool down)
     {
-        uint scanEx = PipInput.MapVirtualKey((uint)vk, 4);
-        ushort scan = (ushort)(scanEx & 0xFF);
-        short extended = (short)(((scanEx & 0xFF00) != 0) ? -1 : 0);
-        short keyUp = (short)(down ? 0 : -1);
-        Input(delegate(IMsRdpInputSink sink) { return sink.SendKeyboardEvent(0, scan, keyUp, 0, extended); }, down ? "scan-down" : "scan-up");
+        if (seamSink == null) SendChildKey(vk, false, down);
+        else
+        {
+            uint scanEx = PipInput.MapVirtualKey((uint)vk, 4);
+            ushort scan = (ushort)(scanEx & 0xFF);
+            short extended = (short)(((scanEx & 0xFF00) != 0) ? -1 : 0);
+            short keyUp = (short)(down ? 0 : -1);
+            Input(delegate(IMsRdpInputSink sink) { return sink.SendKeyboardEvent(0, scan, keyUp, 0, extended); }, down ? "scan-down" : "scan-up");
+        }
         if (down) Owe(new OwedRelease(OwedKind.Scan, vk));
         else Forget(OwedKind.Scan, vk);
     }
@@ -1640,6 +1692,8 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         // vouch for it. Anything missing leaves the focus unknown.
         bool foregroundKnown = result.ContainsKey("foregroundHwnd") && result.ContainsKey("foregroundPid") && result.ContainsKey("foregroundThread");
         bool controlKnown = result.ContainsKey("focusHwnd") && result.ContainsKey("focusClass") && result.ContainsKey("focusCtrlId") && result.ContainsKey("focusResolved");
+        cursor.FocusQuerySucceeded = IsTrue(result, "focusQuerySucceeded");
+        cursor.ForegroundKnown = foregroundKnown && IsTrue(result, "foregroundKnown");
         cursor.FocusKnown = foregroundKnown && controlKnown && IsTrue(result, "focusResolved") && IsTrue(result, "foregroundKnown");
         cursor.Foreground = foregroundKnown ? Convert.ToInt64(result["foregroundHwnd"]) : 0;
         cursor.ForegroundPid = foregroundKnown ? Convert.ToInt32(result["foregroundPid"]) : 0;
@@ -1713,6 +1767,8 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         // saw them; meaningful only when FocusKnown (a helper that does not
         // report them, or that cannot resolve a control, cannot vouch).
         public bool FocusKnown;
+        public bool ForegroundKnown;
+        public bool FocusQuerySucceeded;
         public long Foreground;
         public int ForegroundPid;
         public int ForegroundThread;
@@ -1992,6 +2048,7 @@ internal static class HostStatus
         info["armed"] = armed;
         info["lease"] = lease;
         info["input"] = "IMsRdpInputSink";
+        info["keyboardInput"] = "child SendInput";
         info["reason"] = connected ? null : connectionReason;
         // Kept for compatibility. There is no global input mode any more: mode
         // is chosen per action and sent with every input call.

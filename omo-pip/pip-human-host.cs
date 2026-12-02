@@ -157,8 +157,8 @@ internal sealed partial class PipForm
     // The production Unicode transport. One event per call, on the UI thread
     // with the lease AND the destination judged in the same turn, after any
     // queue wait: a cut or a focus/session change that lands while the event
-    // waited for the UI thread is seen before the event goes out. hr < 0 is
-    // a refusal (nothing went out); an exception is unknown; either way a
+    // waited for the UI thread is seen before the event goes out. A refusal is
+    // definite (nothing went out). An exception can be ambiguous. A
     // code unit whose down went out or may have gone out stays owed an up.
     private sealed class FormUnicodeSink : IUnicodeSink
     {
@@ -213,20 +213,23 @@ internal sealed partial class PipForm
         }
     }
 
-    // UI thread. One Unicode key event through the sink, recording what is
+    // UI thread. One Unicode key event through the child helper, recording what is
     // held with its destination. Throws nothing: a transport exception is an
     // Unknown outcome.
     private UnicodeOutcome SendUnicodeEvent(ushort codeUnit, bool down)
     {
         try
         {
-            short keyUp = (short)(down ? 0 : -1);
-            Input(delegate(IMsRdpInputSink sink) { return sink.SendKeyboardEvent(1, codeUnit, keyUp, 0, 0); }, down ? "unicode-down" : "unicode-up");
+            if (seamSink == null) SendChildKey(codeUnit + 1, true, down);
+            else
+            {
+                short keyUp = (short)(down ? 0 : -1);
+                Input(delegate(IMsRdpInputSink sink) { return sink.SendKeyboardEvent(1, codeUnit, keyUp, 0, 0); }, down ? "unicode-down" : "unicode-up");
+            }
         }
         catch (InvalidOperationException)
         {
-            // The sink answered hr < 0 (after its one foreground retry):
-            // refused, nothing went out.
+            // The transport refused the event before sending it.
             return UnicodeOutcome.Refused;
         }
         catch (Exception)
@@ -305,8 +308,8 @@ internal sealed partial class PipForm
             }
             if (helper.Pid != d.HelperPid)
             {
-                // The helper observes, but does not own the RDP sink. Its replacement
-                // can authorize cleanup ONLY after positively identifying the original control.
+                // A replacement helper can authorize cleanup only after
+                // positively identifying the original control.
                 now.FillFocus(helper.Pid, helper.Session, helper.Foreground, helper.ForegroundPid,
                     helper.ForegroundThread, helper.FocusHwnd, helper.FocusClass, helper.FocusCtrlId, helper.FocusResolved);
                 if (helper.Session != d.Session || !helper.FocusResolved || !d.SameFocus(now))
@@ -485,12 +488,13 @@ internal sealed partial class PipForm
     // when `strictFocus`); else the StopCodes code. The session facts are
     // read before and again after the helper read. Never touches the UI
     // thread, so it is safe inside a UI turn (no self-deadlock).
-    private string DestinationProblem(ActionContext context, bool strictFocus, int helperMs, bool startHelper)
+    private string DestinationProblem(ActionContext context, bool strictFocus, int helperMs, bool startHelper, Action<RealCursor> observeFocus = null)
     {
         string code;
         ActionContext now = ReadContextBase(out code);
         if (now == null) return code;
         RealCursor focus = ReadRealCursor(context.Session, helperMs, startHelper);
+        if (observeFocus != null) observeFocus(focus);
         if (focus == null || focus.Pid <= 0) return StopCodes.FocusUnverified;
         if (!focus.FocusKnown) return StopCodes.FocusUnverified;
         now.FillFocus(focus.Pid, focus.Session, focus.Foreground, focus.ForegroundPid, focus.ForegroundThread,
