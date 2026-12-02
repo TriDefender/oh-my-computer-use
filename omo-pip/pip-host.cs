@@ -135,6 +135,7 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
     private bool authDeclined;
     private bool authSubmitted;
     private bool connected;
+    private string connectionReason = "connecting";
     // Set by the shutdown command: the close that follows is a stop request
     // from cua_down, not a user click on the title bar (which only hides).
     private bool shuttingDown;
@@ -384,8 +385,9 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
             {
             }
         }
-        Invoke(ocx, "Connect");
         connected = false;
+        connectionReason = "connecting";
+        Invoke(ocx, "Connect");
         loginButton.Visible = true;
         status.Text = "正在连接子会话，ConnectToChildSession=" + readBack + "。登录完成前不接受输入。";
         BeginReadyPoll();
@@ -412,28 +414,19 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
             object flag = Get(rdp.Ocx(), "Connected");
             if (Convert.ToInt32(flag) == 0)
             {
+                connectionReason = "connecting";
                 return;
             }
-            int hr = armed ? Sink().SendMouseMoveEvent(1, 1) : 0;
-            if (hr < 0)
+            // Readiness depends on the RDP link and child sign-in. The input
+            // sink can refuse a move while the host is in the background.
+            string pendingReason = ChildConnectionReason();
+            if (pendingReason != null)
             {
-                SetForegroundWindow(Handle);
-                hr = Sink().SendMouseMoveEvent(1, 1);
-            }
-            if (hr < 0)
-            {
-                return;
-            }
-            // The RDP link being up is not the same as the child desktop being
-            // usable: a session sitting at its Windows logon step is linked
-            // and accepts input, but its UI is a native credential screen the
-            // agent can neither read nor drive. WTS knows whether anybody has
-            // signed in; that is the readiness line.
-            if (!ChildSignedIn())
-            {
+                connectionReason = pendingReason;
                 return;
             }
             connected = true;
+            connectionReason = null;
             readyTimer.Stop();
             // A finished sign-in ends the whole auth episode: a later drop
             // may prompt again, and no old refusal is remembered.
@@ -448,7 +441,8 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         }
         catch (Exception ex)
         {
-            status.Text = "等待登录: " + ex.GetBaseException().Message;
+            connectionReason = "connecting";
+            status.Text = "正在连接: " + ex.GetBaseException().Message;
         }
     }
 
@@ -480,8 +474,13 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
 
     private void OnAuthTimeout(object sender, EventArgs e)
     {
+        if (connected || authDeclined)
+        {
+            authTimer.Stop();
+            return;
+        }
+        if (connectionReason != "wait_auth_login") return;
         authTimer.Stop();
-        if (connected || authDeclined) return;
         ShowAuthPopup(authSubmitted ? "上次登录未完成，请重新输入密码。" : null);
     }
 
@@ -537,28 +536,24 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
     // while the session is still at its logon step.
     private const int WtsUserName = 5;
 
-    // True when the child session reports a signed-in user, or when that
-    // cannot be read (an unreadable name is not proof of a logon screen, and
-    // the RDP-side probe has already passed). WTSUserName is the one signal
-    // that separates "linked to a logon screen" from "usable desktop".
-    private bool ChildSignedIn()
+    private string ChildConnectionReason()
     {
         uint session;
         if (!WTSGetChildSessionId(out session) || session == 0 || session == uint.MaxValue
             || session == (uint)Process.GetCurrentProcess().SessionId)
         {
-            return ChildLogin.SignedIn(false, null, false);
+            return "connecting";
         }
         IntPtr buffer;
         uint bytes;
         if (!WTSQuerySessionInformation(IntPtr.Zero, session, WtsUserName, out buffer, out bytes) || buffer == IntPtr.Zero)
         {
-            return ChildLogin.SignedIn(false, null, false);
+            return HelperRunning() ? null : "connecting";
         }
         try
         {
             string user = bytes >= 2 ? Marshal.PtrToStringUni(buffer) : "";
-            return ChildLogin.SignedIn(true, user, string.IsNullOrEmpty(user) && HelperRunning());
+            return !string.IsNullOrEmpty(user) || HelperRunning() ? null : "wait_auth_login";
         }
         finally
         {
@@ -738,7 +733,7 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
                         if (denied != null) return denied;
                         if (!connected)
                         {
-                            return NotConnectedReply("Child session is not logged in yet.");
+                            return NotConnectedReply("Child session is not connected.");
                         }
                         if (route == HostRoute.FastMove)
                         {
@@ -759,15 +754,15 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
                         return DoKey(cmd);
                     }
                 case HostRoute.Observe:
-                    if (!connected && name != "windows" && name != "tree")
+                    if (!connected)
                     {
-                        return NotConnectedReply("Child session is not logged in yet.");
+                        return NotConnectedReply("Child session is not connected.");
                     }
                     return AskHelper(line);
                 case HostRoute.Deferred:
                     if (!connected)
                     {
-                        return NotConnectedReply("Child session is not logged in yet.");
+                        return NotConnectedReply("Child session is not connected.");
                     }
                     return AskHelper(name == "window_shot" ? line.Replace("\"cmd\":\"window_shot\"", "\"cmd\":\"shot\"") : line);
             }
@@ -870,9 +865,8 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
 
     string IHostCommandTarget.Observe(string line)
     {
-        if (!OnUi(delegate { return connected; }))
-            return NotConnectedReply("Child session is not connected.");
-        return AskHelper(line);
+        string denied = OnUi(delegate { return connected ? null : NotConnectedReply("Child session is not connected."); });
+        return denied ?? AskHelper(line);
     }
 
     string IHostCommandTarget.Defer(string line)
@@ -913,7 +907,7 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
     private string StatusReply(object cursor)
     {
         return PipJson.Ok(HostStatus.Info(connected, rdp.ClientSize.Width, rdp.ClientSize.Height, desktopWidth, desktopHeight, armed,
-            armed && connected ? gate.Lease : null, cursor));
+            armed && connected ? gate.Lease : null, cursor, connectionReason));
     }
 
     // Pipe worker. Fast typing. Pure ASCII goes out as unicode key events one
@@ -1047,6 +1041,8 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         }
         MoveAgentPointer(dx, dy);
         Input(delegate(IMsRdpInputSink sink) { return sink.SendMouseButtonEvent(buttonType, -1, dx, dy); }, "down");
+        // Keep the press across an input frame before releasing it.
+        System.Threading.Thread.Sleep(40);
         Input(delegate(IMsRdpInputSink sink) { return sink.SendMouseButtonEvent(buttonType, 0, dx, dy); }, "up");
         return PipJson.Ok(PointResult(cmd, dx, dy));
     }
@@ -1072,14 +1068,9 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         return PipJson.Fail(code, StopCodes.Message(code));
     }
 
-    // UI thread (and the pure Observe reply). One refusal for "the child is
-    // not signed in yet". The code stays not_connected for every existing
-    // caller; `reason` names what has to happen before anything can work:
-    // wait_auth_login — a person enters the Windows password in the host's
-    // login prompt, then the caller retries.
     private string NotConnectedReply(string message)
     {
-        return PipJson.FailReason(StopCodes.NotConnected, message, "wait_auth_login");
+        return PipJson.FailReason(StopCodes.NotConnected, message, connectionReason);
     }
 
     private void SendText(string text)
@@ -1989,7 +1980,7 @@ internal static class HostStatus
         }
     }
 
-    internal static Dictionary<string, object> Info(bool connected, int width, int height, int desktopWidth, int desktopHeight, bool armed, string lease, object cursor)
+    internal static Dictionary<string, object> Info(bool connected, int width, int height, int desktopWidth, int desktopHeight, bool armed, string lease, object cursor, string connectionReason)
     {
         Dictionary<string, object> info = new Dictionary<string, object>();
         info["running"] = true;
@@ -2001,10 +1992,7 @@ internal static class HostStatus
         info["armed"] = armed;
         info["lease"] = lease;
         info["input"] = "IMsRdpInputSink";
-        // One reason for every not-connected status: the child session is at
-        // its sign-in step. A person has to enter the Windows password in the
-        // host's login prompt; retry once it is done. Null when connected.
-        info["reason"] = connected ? null : "wait_auth_login";
+        info["reason"] = connected ? null : connectionReason;
         // Kept for compatibility. There is no global input mode any more: mode
         // is chosen per action and sent with every input call.
         info["humanInput"] = false;
@@ -2042,15 +2030,6 @@ internal static class HostStatus
 // step. Pure, so qa/host-boundary-test.cs can table-test it without a session:
 // an unreadable user name is unknown, never proof of a logon screen; an empty
 // one is, unless a helper already runs inside that session.
-internal static class ChildLogin
-{
-    internal static bool SignedIn(bool userKnown, string user, bool helperRunning)
-    {
-        if (!userKnown || user == null) return true;
-        return user.Length > 0 || helperRunning;
-    }
-}
-
 // The host's own sign-in prompt for the child session.
 //
 // Why not the Windows logon UI inside the RDP view: it is a native credential

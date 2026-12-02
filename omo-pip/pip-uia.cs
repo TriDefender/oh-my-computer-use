@@ -205,7 +205,7 @@ internal static class PipUia
             }
             if (name == "tree")
             {
-                return Ok(Tree(cmd));
+                return Tree(cmd);
             }
             if (name == "shot" || name == "window_shot")
             {
@@ -214,7 +214,27 @@ internal static class PipUia
                 {
                     return Fail("not_child_session", guard);
                 }
-                return Ok(Shot(Hwnd(cmd)));
+                IntPtr hwnd;
+                bool gone;
+                string scopeError = FindScope(cmd, out hwnd, out gone);
+                if (scopeError != null) return Fail("invalid_arguments", scopeError);
+                if (gone || hwnd == IntPtr.Zero) return Fail("window_not_found", "Window was not found.");
+                try
+                {
+                    return Ok(Shot(hwnd));
+                }
+                catch (InvalidOperationException)
+                {
+                    return CaptureFailed("use cua_screenshot");
+                }
+                catch (ExternalException)
+                {
+                    return CaptureFailed("use cua_screenshot");
+                }
+                catch (ArgumentException)
+                {
+                    return CaptureFailed("use cua_screenshot");
+                }
             }
             if (name == "screenshot")
             {
@@ -673,14 +693,29 @@ internal static class PipUia
         return item;
     }
 
-    private static Dictionary<string, object> Tree(Dictionary<string, object> cmd)
+    private static string CaptureFailed(string hint)
     {
-        IntPtr hwnd = Hwnd(cmd);
+        return Json.Serialize(new Dictionary<string, object>
+        {
+            { "ok", false }, { "code", "capture_failed" },
+            { "message", "Window capture failed." }, { "hint", hint }
+        });
+    }
+
+    private static string Tree(Dictionary<string, object> cmd)
+    {
+        IntPtr hwnd;
+        bool gone;
+        string scopeError = FindScope(cmd, out hwnd, out gone);
+        if (scopeError != null) return Fail("invalid_arguments", scopeError);
+        if (gone) return Fail("window_not_found", "Window was not found.");
         if (hwnd == IntPtr.Zero)
         {
             hwnd = GetForegroundWindow();
         }
-        AutomationElement root = AutomationElement.FromHandle(hwnd);
+        if (!IsWindow(hwnd)) return Fail("window_not_found", "Window was not found.");
+        AutomationElement root = Property(delegate { return AutomationElement.FromHandle(hwnd); }, null);
+        if (root == null) return Fail("tree_walk_failed", "UI Automation could not read the root element.");
         int depth = Int(cmd, "depth", 3);
         if (depth < 1)
         {
@@ -691,51 +726,44 @@ internal static class PipUia
             depth = 6;
         }
         nodes = 0;
-        Dictionary<string, object> tree = Walk(root, depth);
+        bool incomplete = false;
+        Dictionary<string, object> tree = Walk(root, depth, ref incomplete);
         tree["hwnd"] = hwnd.ToInt64();
-        tree["truncated"] = nodes >= MaxNodes;
-        return tree;
+        tree["truncated"] = incomplete || nodes >= MaxNodes;
+        return Ok(tree);
     }
 
-    private static Dictionary<string, object> Walk(AutomationElement element, int depth)
+    private static Dictionary<string, object> Walk(AutomationElement element, int depth, ref bool incomplete)
     {
         nodes++;
         Dictionary<string, object> node = new Dictionary<string, object>();
-        node["name"] = Safe(delegate { return element.Current.Name; });
-        node["type"] = Safe(delegate { return element.Current.ControlType.ProgrammaticName; });
-        node["id"] = Safe(delegate { return element.Current.AutomationId; });
-        node["class"] = Safe(delegate { return element.Current.ClassName; });
-        try
-        {
-            System.Windows.Rect bounds = element.Current.BoundingRectangle;
-            node["x"] = (int)bounds.X;
-            node["y"] = (int)bounds.Y;
-            node["w"] = (int)bounds.Width;
-            node["h"] = (int)bounds.Height;
-        }
-        catch (ElementNotAvailableException)
-        {
-        }
+        node["name"] = Property(delegate { return element.Current.Name; }, "") ?? "";
+        ControlType type = Property(delegate { return element.Current.ControlType; }, null);
+        if (type == null) incomplete = true;
+        node["type"] = type == null ? "" : type.ProgrammaticName;
+        node["id"] = Property(delegate { return element.Current.AutomationId; }, "") ?? "";
+        node["class"] = Property(delegate { return element.Current.ClassName; }, "") ?? "";
+        PutBounds(node, element);
         List<object> children = new List<object>();
         if (depth > 0 && nodes < MaxNodes)
         {
-            AutomationElementCollection found = null;
-            try
+            AutomationElementCollection found = Property(
+                delegate { return element.FindAll(TreeScope.Children, Condition.TrueCondition); }, null);
+            if (found == null)
             {
-                found = element.FindAll(TreeScope.Children, Condition.TrueCondition);
+                incomplete = true;
             }
-            catch (ElementNotAvailableException)
+            else
             {
-            }
-            if (found != null)
-            {
-                foreach (AutomationElement child in found)
+                for (int i = 0; i < found.Count && nodes < MaxNodes; i++)
                 {
-                    if (nodes >= MaxNodes)
+                    AutomationElement child = Property(delegate { return found[i]; }, null);
+                    if (child == null)
                     {
-                        break;
+                        incomplete = true;
+                        continue;
                     }
-                    children.Add(Walk(child, depth - 1));
+                    children.Add(Walk(child, depth - 1, ref incomplete));
                 }
             }
         }
@@ -767,6 +795,11 @@ internal static class PipUia
         {
             return fallback;
         }
+        catch (NullReferenceException)
+        {
+            // Managed UIA can throw while decoding a provider's element or property.
+            return fallback;
+        }
     }
 
     private static void PutTruncated(Dictionary<string, object> item, string key, string value)
@@ -784,20 +817,23 @@ internal static class PipUia
         item[key] = value;
     }
 
-    // BoundingRectangle arrives as doubles; real screen coordinates always fit
-    // an int, but a broken provider may hand back anything, so clamp instead of
-    // silently wrapping around.
-    private static int ClipToInt(double value)
+    private static void PutBounds(Dictionary<string, object> item, AutomationElement element)
     {
-        if (double.IsNaN(value) || value <= int.MinValue)
+        System.Windows.Rect bounds = Property(delegate { return element.Current.BoundingRectangle; }, System.Windows.Rect.Empty);
+        if (bounds.IsEmpty || !ValidCoordinate(bounds.X) || !ValidCoordinate(bounds.Y)
+            || !ValidCoordinate(bounds.Width) || !ValidCoordinate(bounds.Height))
         {
-            return int.MinValue;
+            return;
         }
-        if (value >= int.MaxValue)
-        {
-            return int.MaxValue;
-        }
-        return (int)value;
+        item["x"] = (int)bounds.X;
+        item["y"] = (int)bounds.Y;
+        item["w"] = (int)bounds.Width;
+        item["h"] = (int)bounds.Height;
+    }
+
+    private static bool ValidCoordinate(double value)
+    {
+        return value > int.MinValue && value <= int.MaxValue;
     }
 
     private static Dictionary<string, object> ElementDict(AutomationElement element)
@@ -813,17 +849,7 @@ internal static class PipUia
         PutTruncated(item, "name", Property(delegate { return element.Current.Name; }, null));
         PutTruncated(item, "automationId", Property(delegate { return element.Current.AutomationId; }, null));
         PutTruncated(item, "class", Property(delegate { return element.Current.ClassName; }, null));
-        try
-        {
-            System.Windows.Rect bounds = element.Current.BoundingRectangle;
-            item["x"] = ClipToInt(bounds.X);
-            item["y"] = ClipToInt(bounds.Y);
-            item["w"] = ClipToInt(bounds.Width);
-            item["h"] = ClipToInt(bounds.Height);
-        }
-        catch (ElementNotAvailableException)
-        {
-        }
+        PutBounds(item, element);
         item["enabled"] = Property(delegate { return element.Current.IsEnabled; }, false);
         item["offscreen"] = Property(delegate { return element.Current.IsOffscreen; }, false);
         item["focused"] = Property(delegate { return element.Current.HasKeyboardFocus; }, false);
@@ -1271,13 +1297,12 @@ internal static class PipUia
         IntPtr hwnd;
         if (!TryFindByTitle(windowTitle, out hwnd))
         {
-            return Ok(GoneResult());
+            return Ok(new Dictionary<string, object> { { "found", false } });
         }
         Rect rect;
         if (!GetWindowRect(hwnd, out rect))
         {
-            // Won the title enumeration, lost the window right after: it is gone.
-            return Ok(GoneResult());
+            return Ok(new Dictionary<string, object> { { "found", false } });
         }
         StringBuilder title = new StringBuilder(512);
         GetWindowText(hwnd, title, title.Capacity);
@@ -1590,19 +1615,6 @@ internal static class PipUia
         }, IntPtr.Zero);
         hwnd = found;
         return found != IntPtr.Zero;
-    }
-
-    private static string Safe(Func<string> read)
-    {
-        try
-        {
-            string value = read();
-            return value == null ? "" : value;
-        }
-        catch (ElementNotAvailableException)
-        {
-            return "";
-        }
     }
 
     private static string Str(Dictionary<string, object> cmd, string key)

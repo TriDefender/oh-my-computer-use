@@ -62,6 +62,11 @@
 | 输入 | `cua_click` `cua_move` `cua_type` `cua_key` `cua_scroll` `cua_drag` | 点击 / 移动 / 打字 / 按键 / 滚轮 / 拖拽（每动作可选 Fast 或 Human） |
 | 生命周期 | `cua_up` `cua_down` | 启动 / 停止小窗（幂等）。harness 退出时小窗自动随之关闭；子会话保持登录，下次 `cua_up` 直接回连 |
 
+- 启动期间，`cua_status` 在建立连接或检查登录状态时返回 `connecting`。需要处理 Windows 登录时返回 `wait_auth_login`。
+- `cua_tree` 找不到指定标题时返回 `window_not_found`。控件树不完整时可能返回 `truncated: true`，无法读取边界的节点会省略 `x`、`y`、`w` 和 `h`。
+- 如果 `cua_window_shot` 返回 `capture_failed`，可用 `cua_screenshot` 查看可见桌面。
+- `cua_wait_for` 的 `kind: "window"` 匹配顶层窗口标题。可用 `cua_screenshot` 确认 Windows 开始菜单已打开。普通等待超时返回 `reason: "timeout"`。
+
 ## 🚀 接入你的 Agent
 
 ### 1. 下载安装件

@@ -62,6 +62,11 @@ A neon ghost arrow floats inside the window (cyan outline + glow), with a magent
 | Input | `cua_click` `cua_move` `cua_type` `cua_key` `cua_scroll` `cua_drag` | click / move / type / key / scroll / drag (Fast or Human per action) |
 | Lifecycle | `cua_up` `cua_down` | start / stop the mini window (idempotent). When your harness exits, the window closes itself too — the child session stays signed in, so the next `cua_up` reattaches instead of logging in again |
 
+- During startup, `cua_status` reports `connecting` while it establishes the link or checks sign-in. `wait_auth_login` indicates that Windows sign-in needs attention.
+- `cua_tree` returns `window_not_found` for an unmatched title. A partial tree can report `truncated: true`, and nodes with unavailable bounds omit `x`, `y`, `w`, and `h`.
+- If `cua_window_shot` returns `capture_failed`, use `cua_screenshot` to inspect the visible desktop.
+- `cua_wait_for` with `kind: "window"` matches top-level window titles. Verify that the Windows Start overlay opened with `cua_screenshot`. Ordinary wait timeouts report `reason: "timeout"`.
+
 ## 🚀 Connect your agent
 
 ### 1. Download the binaries
