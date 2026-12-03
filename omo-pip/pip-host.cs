@@ -87,6 +87,89 @@ internal interface IMsRdpInputSink
     int SendSyncEvent(uint syncFlags);
 }
 
+// The control's own credential prompt UI is switched by
+// IMsRdpClientNonScriptable5.AllowPromptingForCredentials (default true).
+// It is not on the control's IDispatch, so set it through the raw vtable.
+// Slot order dumped from this machine's mstscax.dll type library: the NS5
+// vtable is one flat chain (IMsTscNonScriptable -> NS -> NS2 -> NS3 -> NS4
+// -> NS5), no IDispatch slots, and every property's PROPERTYPUT slot comes
+// before its PROPERTYGET slot. Only the AllowPromptingForCredentials pair is
+// ever called; the rest exist to keep the vtable offsets correct.
+[ComImport]
+[Guid("4F6996D5-D7B1-412C-B0FF-063718566907")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IMsRdpClientNonScriptable5
+{
+    // IMsTscNonScriptable
+    void put_ClearTextPassword([MarshalAs(UnmanagedType.BStr)] string value);
+    void put_PortablePassword([MarshalAs(UnmanagedType.BStr)] string value);
+    [return: MarshalAs(UnmanagedType.BStr)] string get_PortablePassword();
+    void put_PortableSalt([MarshalAs(UnmanagedType.BStr)] string value);
+    [return: MarshalAs(UnmanagedType.BStr)] string get_PortableSalt();
+    void put_BinaryPassword([MarshalAs(UnmanagedType.BStr)] string value);
+    [return: MarshalAs(UnmanagedType.BStr)] string get_BinaryPassword();
+    void put_BinarySalt([MarshalAs(UnmanagedType.BStr)] string value);
+    [return: MarshalAs(UnmanagedType.BStr)] string get_BinarySalt();
+    void ResetPassword();
+    // IMsRdpClientNonScriptable
+    void NotifyRedirectDeviceChange(UIntPtr wParam, IntPtr lParam);
+    void SendKeys(int numKeys, IntPtr pbArrayKeyUp, IntPtr plKeyData);
+    // IMsRdpClientNonScriptable2
+    void put_UIParentWindowHandle(IntPtr value);
+    IntPtr get_UIParentWindowHandle();
+    // IMsRdpClientNonScriptable3
+    void put_ShowRedirectionWarningDialog([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_ShowRedirectionWarningDialog();
+    void put_PromptForCredentials([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_PromptForCredentials();
+    void put_NegotiateSecurityLayer([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_NegotiateSecurityLayer();
+    void put_EnableCredSspSupport([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_EnableCredSspSupport();
+    void put_RedirectDynamicDrives([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_RedirectDynamicDrives();
+    void put_RedirectDynamicDevices([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_RedirectDynamicDevices();
+    object get_DeviceCollection();
+    object get_DriveCollection();
+    void put_WarnAboutSendingCredentials([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_WarnAboutSendingCredentials();
+    void put_WarnAboutClipboardRedirection([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_WarnAboutClipboardRedirection();
+    void put_ConnectionBarText([MarshalAs(UnmanagedType.BStr)] string value);
+    [return: MarshalAs(UnmanagedType.BStr)] string get_ConnectionBarText();
+    // IMsRdpClientNonScriptable4
+    void put_RedirectionWarningType(int value);
+    int get_RedirectionWarningType();
+    void put_MarkRdpSettingsSecure([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_MarkRdpSettingsSecure();
+    void put_PublisherCertificateChain(object value);
+    object get_PublisherCertificateChain();
+    void put_WarnAboutPrinterRedirection([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_WarnAboutPrinterRedirection();
+    void put_AllowCredentialSaving([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_AllowCredentialSaving();
+    void put_PromptForCredsOnClient([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_PromptForCredsOnClient();
+    void put_LaunchedViaClientShellInterface([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_LaunchedViaClientShellInterface();
+    void put_TrustedZoneSite([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_TrustedZoneSite();
+    // IMsRdpClientNonScriptable5
+    void put_UseMultimon([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_UseMultimon();
+    int get_RemoteMonitorCount();
+    void GetRemoteMonitorsBoundingBox(out int left, out int top, out int right, out int bottom);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_RemoteMonitorLayoutMatchesLocal();
+    void put_DisableConnectionBar([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    void put_DisableRemoteAppCapsCheck([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_DisableRemoteAppCapsCheck();
+    void put_WarnAboutDirectXRedirection([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_WarnAboutDirectXRedirection();
+    void put_AllowPromptingForCredentials([MarshalAs(UnmanagedType.VariantBool)] bool value);
+    [return: MarshalAs(UnmanagedType.VariantBool)] bool get_AllowPromptingForCredentials();
+}
+
 internal sealed class RdpAx : AxHost
 {
     public RdpAx() : base("{1DF7C823-B2D4-4B54-975A-F2AC5D7CF8B8}")
@@ -387,11 +470,30 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
         }
         connected = false;
         connectionReason = "connecting";
+        DisableNativeCredentialPrompt(ocx);
         Invoke(ocx, "Connect");
         loginButton.Visible = true;
         status.Text = "正在连接子会话，ConnectToChildSession=" + readBack + "。登录完成前不接受输入。";
         BeginReadyPoll();
         BeginAuthTimeout();
+    }
+
+    // Kill the control's native credential dialogs (the initial "enter your
+    // credentials" sheet and the "your credentials did not work" retry sheet
+    // that CredSSP pops on a failed loopback logon). Without this the native
+    // dialog appears on top of the host's own AuthPopup and steals the input.
+    // Best effort: if the query interface or the write ever fails, the
+    // connect still proceeds, just with the old native prompt.
+    private void DisableNativeCredentialPrompt(object ocx)
+    {
+        try
+        {
+            IMsRdpClientNonScriptable5 ns = (IMsRdpClientNonScriptable5)ocx;
+            ns.put_AllowPromptingForCredentials(false);
+        }
+        catch (Exception)
+        {
+        }
     }
 
     private System.Windows.Forms.Timer readyTimer;
@@ -479,7 +581,12 @@ internal sealed partial class PipForm : Form, IHostCommandTarget
             authTimer.Stop();
             return;
         }
-        if (connectionReason != "wait_auth_login") return;
+        if (connectionReason != "wait_auth_login" && connectionReason != "connecting") return;
+        // A localhost loopback that is still not usable after the delay is an
+        // auth problem, not a slow link: CredSSP refusal (no child session at
+        // all, or a silent failure the ready-poll can only see as
+        // "connecting") belongs to the host's AuthPopup, the same as a child
+        // session stuck at its logon screen.
         authTimer.Stop();
         ShowAuthPopup(authSubmitted ? "上次登录未完成，请重新输入密码。" : null);
     }
