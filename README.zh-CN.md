@@ -79,7 +79,7 @@
 | `omo-pip-keep.exe` | 小窗本体（RDP 视图 + 切断按钮 + 指针标记） |
 | `omo-pip-uia.exe` | 子会话内的 UIA 工人（无窗口运行） |
 | `omo-pip-enable.exe` | 一次性启用器——授予 Windows 子会话权限（管理员）；由小窗的"启用"按钮拉起 |
-| `omo-pip-marker.exe` | 会话静音器——host 启动时拉起，阻止自启应用在全新子会话里弹窗 |
+| `omo-pip-marker.exe` | 会话静音器（无窗口运行）——host 启动时拉起，阻止自启应用在全新子会话里弹窗 |
 
 ### 2. 部署
 
@@ -147,7 +147,7 @@
 | `omo-pip-keep.exe` | `pip-host.cs` 等 15 个源文件（winexe，引用 WinForms/Drawing） |
 | `omo-pip-uia.exe` | `pip-uia.cs` + `session-identity.cs`（winexe，无窗口；引用 UIAutomationClient/Types + WindowsBase） |
 | `omo-pip-enable.exe` | `enable-child.cs`（单文件，无额外引用） |
-| `omo-pip-marker.exe` | `pip-marker.cs`（单文件，无额外引用） |
+| `omo-pip-marker.exe` | `pip-marker.cs`（winexe，无窗口；单文件，无额外引用） |
 
 [发布工作流](.github/workflows/release.yml)使用同一份[构建脚本](scripts/build.ps1)。
 

@@ -79,7 +79,7 @@ Grab the latest build from [Releases](../../releases):
 | `omo-pip-keep.exe` | the mini window itself (RDP view + kill switch + pointer marker) |
 | `omo-pip-uia.exe` | UIA worker inside the child session (runs without a window) |
 | `omo-pip-enable.exe` | one-time enabler — grants Windows child-session consent (admin); the host's Enable button runs it |
-| `omo-pip-marker.exe` | session silencer — the host launches it at startup so autostart apps don't pop inside fresh child sessions |
+| `omo-pip-marker.exe` | session silencer (runs without a window) — the host launches it at startup so autostart apps don't pop inside fresh child sessions |
 
 ### 2. Deploy
 
@@ -158,7 +158,7 @@ On Windows, run the following command in PowerShell from the repository root. Th
 | `omo-pip-keep.exe` | `pip-host.cs` and 15 source files in total (winexe, refs WinForms/Drawing) |
 | `omo-pip-uia.exe` | `pip-uia.cs` + `session-identity.cs` (winexe, so no window; refs UIAutomationClient/Types + WindowsBase) |
 | `omo-pip-enable.exe` | `enable-child.cs` (single file, no extra references) |
-| `omo-pip-marker.exe` | `pip-marker.cs` (single file, no extra references) |
+| `omo-pip-marker.exe` | `pip-marker.cs` (winexe, so no window; single file, no extra references) |
 
 The [release workflow](.github/workflows/release.yml) uses the same [build script](scripts/build.ps1).
 

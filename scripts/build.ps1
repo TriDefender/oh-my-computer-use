@@ -43,8 +43,10 @@ try {
 
     # Session startup silencer: the host launches it at startup; it
     # pre-seeds the volatile explorer markers that keep autostart apps
-    # out of fresh child sessions.
-    & $csc @common ("/out:" + (Join-Path $OutputDirectory "omo-pip-marker.exe")) pip-marker.cs
+    # out of fresh child sessions. /target:winexe: the host launches it
+    # on the user's real desktop, where a console program would flash a
+    # terminal window; its Main only logs to a file and returns an exit code.
+    & $csc @common /target:winexe ("/out:" + (Join-Path $OutputDirectory "omo-pip-marker.exe")) pip-marker.cs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     # Smoke: the bridge must list the 15 tools, including the newest ones.
@@ -56,18 +58,21 @@ try {
     if ($tools.Count -ne 15) { throw "tools/list smoke failed: expected 15 tools, got $($tools.Count)" }
     Write-Host "tools/list smoke passed (15 tools)"
 
-    # Gate: the helper must be GUI subsystem (IMAGE_SUBSYSTEM_WINDOWS_GUI = 2),
-    # never CUI (3), or it opens a console window on the child desktop.
+    # Gate: the windowless artifacts must be GUI subsystem
+    # (IMAGE_SUBSYSTEM_WINDOWS_GUI = 2), never CUI (3), or they open a
+    # console window on the child desktop (uia) / the user's desktop (marker).
     # PE layout: e_lfanew (Int32 LE) at 0x3C; Subsystem (UInt16 LE) at
     # e_lfanew + 24 + 68 for both PE32 and PE32+.
-    $uiaExe = Join-Path $OutputDirectory 'omo-pip-uia.exe'
-    $peBytes = [System.IO.File]::ReadAllBytes($uiaExe)
-    $peOffset = [BitConverter]::ToInt32($peBytes, 0x3C)
-    $subsystem = [BitConverter]::ToUInt16($peBytes, $peOffset + 24 + 68)
-    if ($subsystem -ne 2) {
-        throw "PE subsystem gate failed: $uiaExe has Subsystem $subsystem, expected 2 (IMAGE_SUBSYSTEM_WINDOWS_GUI). Was /target:winexe dropped from the omo-pip-uia.exe csc line?"
+    foreach ($artifact in @('omo-pip-uia.exe', 'omo-pip-marker.exe')) {
+        $artifactPath = Join-Path $OutputDirectory $artifact
+        $peBytes = [System.IO.File]::ReadAllBytes($artifactPath)
+        $peOffset = [BitConverter]::ToInt32($peBytes, 0x3C)
+        $subsystem = [BitConverter]::ToUInt16($peBytes, $peOffset + 24 + 68)
+        if ($subsystem -ne 2) {
+            throw "PE subsystem gate failed: $artifactPath has Subsystem $subsystem, expected 2 (IMAGE_SUBSYSTEM_WINDOWS_GUI). Was /target:winexe dropped from the $artifact csc line?"
+        }
+        Write-Host "$artifact subsystem gate passed (2 = WINDOWS_GUI)"
     }
-    Write-Host "omo-pip-uia.exe subsystem gate passed (2 = WINDOWS_GUI)"
 } finally {
     Pop-Location
 }
