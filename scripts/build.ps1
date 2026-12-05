@@ -27,7 +27,12 @@ try {
     $uiaRef2 = '/r:' + (Resolve-Gac 'UIAutomationTypes')
     $uiaRef3 = '/r:' + (Resolve-Gac 'WindowsBase')
     Write-Host "uia refs: $uiaRef1 | $uiaRef2 | $uiaRef3"
-    & $csc @common /main:PipUia '/r:System.dll' @winforms $uiaRef1 $uiaRef2 $uiaRef3 ("/out:" + (Join-Path $OutputDirectory "omo-pip-uia.exe")) pip-uia.cs session-identity.cs
+    # /target:winexe: the helper runs on the child session's interactive
+    # desktop for the whole session. As a console program Windows opens a
+    # terminal window there that agents mistake for part of the sandbox;
+    # its Main never uses Console (named pipe + file log), so GUI
+    # subsystem = no window at all.
+    & $csc @common /target:winexe /main:PipUia '/r:System.dll' @winforms $uiaRef1 $uiaRef2 $uiaRef3 ("/out:" + (Join-Path $OutputDirectory "omo-pip-uia.exe")) pip-uia.cs session-identity.cs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     # One-time enabler: grants the Windows child-session consent the host
@@ -50,6 +55,19 @@ try {
     $tools = ($listed | ConvertFrom-Json).result.tools
     if ($tools.Count -ne 15) { throw "tools/list smoke failed: expected 15 tools, got $($tools.Count)" }
     Write-Host "tools/list smoke passed (15 tools)"
+
+    # Gate: the helper must be GUI subsystem (IMAGE_SUBSYSTEM_WINDOWS_GUI = 2),
+    # never CUI (3), or it opens a console window on the child desktop.
+    # PE layout: e_lfanew (Int32 LE) at 0x3C; Subsystem (UInt16 LE) at
+    # e_lfanew + 24 + 68 for both PE32 and PE32+.
+    $uiaExe = Join-Path $OutputDirectory 'omo-pip-uia.exe'
+    $peBytes = [System.IO.File]::ReadAllBytes($uiaExe)
+    $peOffset = [BitConverter]::ToInt32($peBytes, 0x3C)
+    $subsystem = [BitConverter]::ToUInt16($peBytes, $peOffset + 24 + 68)
+    if ($subsystem -ne 2) {
+        throw "PE subsystem gate failed: $uiaExe has Subsystem $subsystem, expected 2 (IMAGE_SUBSYSTEM_WINDOWS_GUI). Was /target:winexe dropped from the omo-pip-uia.exe csc line?"
+    }
+    Write-Host "omo-pip-uia.exe subsystem gate passed (2 = WINDOWS_GUI)"
 } finally {
     Pop-Location
 }

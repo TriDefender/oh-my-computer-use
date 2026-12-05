@@ -77,7 +77,7 @@ Grab the latest build from [Releases](../../releases):
 |---|---|
 | `omo-pip-mcp3.exe` | **MCP bridge** — what your client connects to (stdio) |
 | `omo-pip-keep.exe` | the mini window itself (RDP view + kill switch + pointer marker) |
-| `omo-pip-uia.exe` | UIA worker inside the child session |
+| `omo-pip-uia.exe` | UIA worker inside the child session (runs without a window) |
 | `omo-pip-enable.exe` | one-time enabler — grants Windows child-session consent (admin); the host's Enable button runs it |
 | `omo-pip-marker.exe` | session silencer — the host launches it at startup so autostart apps don't pop inside fresh child sessions |
 
@@ -156,7 +156,7 @@ On Windows, run the following command in PowerShell from the repository root. Th
 |---|---|
 | `omo-pip-mcp3.exe` | `pip-mcp.cs` + `mode-contract.cs` |
 | `omo-pip-keep.exe` | `pip-host.cs` and 15 source files in total (winexe, refs WinForms/Drawing) |
-| `omo-pip-uia.exe` | `pip-uia.cs` + `session-identity.cs` (refs UIAutomationClient/Types + WindowsBase) |
+| `omo-pip-uia.exe` | `pip-uia.cs` + `session-identity.cs` (winexe, so no window; refs UIAutomationClient/Types + WindowsBase) |
 | `omo-pip-enable.exe` | `enable-child.cs` (single file, no extra references) |
 | `omo-pip-marker.exe` | `pip-marker.cs` (single file, no extra references) |
 
