@@ -69,23 +69,13 @@ A neon ghost arrow floats inside the window (cyan outline + glow), with a magent
 
 ## 🚀 Install
 
-**Recommended — paste this one line to your agent:**
+**TL;DR: paste this one line to your agent:**
 
 ```text
 Read https://raw.githubusercontent.com/TriDefender/oh-my-computer-use/main/INSTALL.md and follow the instructions: download the omo-pip MCP server and skill bundles from the latest release, install and register them, verify with cua_up/cua_status/cua_windows, and brief me on what I should know before using it.
 ```
-```
 
-Or read [INSTALL.md](INSTALL.md) yourself: it is the single install path, written for an
-agent to execute. It downloads the two release bundles (`oh-my-computer-use-binaries.zip`
-and `oh-my-computer-use-skill.zip`), enables Windows child sessions (Windows 10/11 Pro or
-higher — Home lacks the RDP hosting the child session needs), unpacks the server and the
-skill manual, registers the MCP server in your agent's config, verifies with
-`cua_up`/`cua_status`/`cua_windows`, and lists the safety briefing you owe the user.
-
-After installing, the agent reads the shipped skill manual (`skill/SKILL.md` +
-`references/`) before touching the sandbox — that manual is the contract for how it
-operates. Once connected, the agent sees the 15 `cua_*` tools; example prompts:
+You may have to restart your harness before being able to use it.
 
 > "Take a screenshot of the desktop" → "wait until Notepad appears" → "click at (960, 540)"
 
@@ -97,7 +87,7 @@ operates. Once connected, the agent sees the 15 `cua_*` tools; example prompts:
 - **Bridge reload.** The production bridge asks the host to close when its input stream ends. The child stays signed in. On `pip_down`, start `omo-pip-keep.exe` or call `cua_up`, then read `cua_status` for the current lease.
 - **Autostart and overlapping windows.** Logon-trigger scheduled tasks can run in a fresh child session. Always-on-top Task Manager and PowerToys dialogs can cover caption buttons. Check the desktop and the exact hit before clicking. The startup marker leaves scheduled tasks alone.
 - **Notepad session restore.** Windows 11 25H2 Notepad can reopen a prior session's unsaved documents as new windows with matching geometry. `cua_windows` titles can be truncated. Verify the actual document and topmost HWND through UI Automation or a screenshot before asserting content or acting on a look-alike window.
-- **Electron and Chromium.** If `cua_tree` still shows a sparse frame, use `cua_element_at` at a screenshot point or `cua_wait_for` with `kind:"text"` or `kind:"element"`.
+- **Electron and Chromium.** If one process is already running in the user's session, it won't load here. Use dedicated tools for browser usage if available.
 
 ## 🏗 How it works
 
@@ -107,11 +97,11 @@ Three processes, one serial pipeline, strictly separated responsibilities:
 Your MCP client (opencode, etc.)
    │ stdio · 15 tools · JSON-RPC
    ▼
-┌─────────────────┐     named pipe     ┌─────────────────┐     named pipe     ┌─────────────────┐
+┌─────────────────┐     named pipe     ┌─────────────────┐     named pipe       ┌─────────────────┐
 │  bridge mcp3    │ ─────────────────▶ │  host window    │ ─────────────────▶ │  helper         │
-│  validate ·     │                    │  RDP view ·     │                    │  UIA observe ·  │
-│  route · lease  │                    │  kill · marker  │                    │  session guard  │
-└─────────────────┘                    └─────────────────┘                    └─────────────────┘
+│  validate ·     │                    │  RDP view ·     │                      │  UIA observe ·  │
+│  route · lease  │                    │  kill · marker  │                      │  session guard  │
+└─────────────────┘                    └─────────────────┘                      └─────────────────┘
                                               ▲
                                  works only inside the isolated
                                  child session — the main desktop
