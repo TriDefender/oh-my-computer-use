@@ -6,7 +6,7 @@
 
 一个 MCP 服务器。接入你的 Agent，它就获得 15 个工具：观察、点击、打字、等待条件出现——全部发生在小窗里的隔离沙箱会话中，**不碰你真实的桌面**。
 
-[下载](../../releases) · [接入你的 Agent](#-接入你的-agent) · [安全模型](#安全模型)
+[下载](../../releases) · [安装](#-安装) · [安全模型](#安全模型)
 
 [English](README.md) · 简体中文
 
@@ -67,41 +67,22 @@
 - 如果 `cua_window_shot` 返回 `capture_failed`，可用 `cua_screenshot` 查看可见桌面。
 - `cua_wait_for` 的 `kind: "window"` 匹配顶层窗口标题。可用 `cua_screenshot` 确认 Windows 开始菜单已打开。普通等待超时返回 `reason: "timeout"`。
 
-## 🚀 接入你的 Agent
+## 🚀 安装
 
-### 1. 下载安装件
+**推荐——把下面这一行粘贴给你的 Agent：**
 
-到 [Releases](../../releases) 下载最新构建：
-
-| 文件 | 角色 |
-|---|---|
-| `omo-pip-mcp3.exe` | **MCP 桥**——你的客户端要接的就是它（stdio） |
-| `omo-pip-keep.exe` | 小窗本体（RDP 视图 + 切断按钮 + 指针标记） |
-| `omo-pip-uia.exe` | 子会话内的 UIA 工人 |
-| `omo-pip-enable.exe` | 一次性启用器——授予 Windows 子会话权限（管理员）；由小窗的"启用"按钮拉起 |
-| `omo-pip-marker.exe` | 会话静音器——host 启动时拉起，阻止自启应用在全新子会话里弹窗 |
-
-### 2. 部署
-
-把五个 exe 放在同一目录下的 Windows 主机上（需 Windows 10/11 专业版及以上——家庭版没有子会话所需的 RDP 主机能力）。首跑：在小窗里点**启用**并允许一次 UAC，再点**连接**。如果子会话需要登录，小窗会在几秒后弹出自己的密码框——RDP 视图里的 Windows 登录界面是原生控件，Agent 既看不见也操作不了，所以由小窗自己收集密码并直接交给 RDP 客户端；密码只用于这一次连接，不会保存。全新子会话不会弹自启噪音（IM 应用等）；登录触发型计划任务仍会运行。
-
-### 3. 注册 MCP 服务器（每个harness不一样，建议让你的agent自己处理配置）
-
-在你的客户端（opencode / Claude Desktop / 任何支持 stdio MCP 的宿主）配置里加入：
-
-```json
-{
-  "mcpServers": {
-    "oh-my-computer-use": {
-      "command": "C:\\oh-my-computer-use\\omo-pip-mcp3.exe"
-    }
-  }
-}
+```text
+Read https://raw.githubusercontent.com/TriDefender/oh-my-computer-use/main/INSTALL.md and follow the instructions: download the omo-pip MCP server and skill bundles from the latest release, install and register them, verify with cua_up/cua_status/cua_windows, and brief me on what I should know before using it.
 ```
 
-### 4. 让 Agent 干活
+或者自己阅读 [INSTALL.md](INSTALL.md)（英文）：它是唯一安装路径，写给 agent 执行。它会从
+最新 release 下载两个 bundle（`oh-my-computer-use-binaries.zip` 与
+`oh-my-computer-use-skill.zip`），启用 Windows 子会话（需 Windows 10/11 专业版及以上——家庭版
+没有子会话所需的 RDP 主机能力），解压服务器与技能手册，在 Agent 配置中注册 MCP 服务器，用
+`cua_up`/`cua_status`/`cua_windows` 验证，并列出应交代给用户的安全须知。
 
-客户端重连后，Agent 会看到 15 个 `cua_*` 工具。让它 `cua_up` 启动小窗，然后：
+安装完成后，Agent 在碰沙箱之前会先读随包发布的技能手册（`skill/SKILL.md` + `references/`）——
+那份手册就是它操作方式的契约。连接成功后 Agent 会看到 15 个 `cua_*` 工具；示例指令：
 
 > 「截图看看桌面」→「等到记事本出现」→「在 (960,540) 点一下」
 
@@ -155,6 +136,8 @@
 
 ```
 omo-pip/             Windows 宿主、MCP 桥和辅助程序的源码
+skill/               Agent 操作手册（SKILL.md + references），随每个 release 发布
+INSTALL.md           唯一安装路径（写给 agent 执行，英文）
 docs/                架构图及可打印的 HTML 页面
 scripts/             本地构建和发布工作流共用的 PowerShell 脚本
 tools/diagnostics/   独立的 Windows 诊断工具

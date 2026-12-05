@@ -6,7 +6,7 @@
 
 An MCP server. Plug it into your agent and it gains 15 tools: observe, click, type, wait for conditions — all inside an isolated sandbox session rendered in that window, **never touching your real desktop**.
 
-[Download](../../releases) · [Connect your agent](#-connect-your-agent) · [Security model](#security-model)
+[Download](../../releases) · [Install](#-install) · [Security model](#security-model)
 
 English · [简体中文](README.zh-CN.md)
 
@@ -67,41 +67,24 @@ A neon ghost arrow floats inside the window (cyan outline + glow), with a magent
 - If `cua_window_shot` returns `capture_failed`, use `cua_screenshot` to inspect the visible desktop.
 - `cua_wait_for` with `kind: "window"` matches top-level window titles. Verify that the Windows Start overlay opened with `cua_screenshot`. Ordinary wait timeouts report `reason: "timeout"`.
 
-## 🚀 Connect your agent
+## 🚀 Install
 
-### 1. Download the binaries
+**Recommended — paste this one line to your agent:**
 
-Grab the latest build from [Releases](../../releases):
-
-| File | Role |
-|---|---|
-| `omo-pip-mcp3.exe` | **MCP bridge** — what your client connects to (stdio) |
-| `omo-pip-keep.exe` | the mini window itself (RDP view + kill switch + pointer marker) |
-| `omo-pip-uia.exe` | UIA worker inside the child session |
-| `omo-pip-enable.exe` | one-time enabler — grants Windows child-session consent (admin); the host's Enable button runs it |
-| `omo-pip-marker.exe` | session silencer — the host launches it at startup so autostart apps don't pop inside fresh child sessions |
-
-### 2. Deploy
-
-Put the five exes in the same folder on a Windows host (Windows 10/11 Pro or higher — Home lacks the RDP hosting the child session needs). First run: click **Enable** in the window and accept the UAC prompt (once), then **Connect**. If the child session needs a sign-in, the host opens its own password prompt after a few seconds — the Windows logon UI inside the RDP view is a native control the agent cannot drive, so the host collects the password itself and passes it straight to the RDP client. It is used for that one connection and is never stored. Fresh child sessions stay free of autostart popups (IM apps and friends); logon-trigger scheduled tasks may still run.
-
-### 3. Register the MCP server (every harness differs — best to let your agent handle the config)
-
-Add this to your client's config (opencode / Claude Desktop / any stdio MCP host):
-
-```json
-{
-  "mcpServers": {
-    "oh-my-computer-use": {
-      "command": "C:\\oh-my-computer-use\\omo-pip-mcp3.exe"
-    }
-  }
-}
+```text
+Read https://raw.githubusercontent.com/TriDefender/oh-my-computer-use/main/INSTALL.md and follow the instructions: download the omo-pip MCP server and skill bundles from the latest release, install and register them, verify with cua_up/cua_status/cua_windows, and brief me on what I should know before using it.
 ```
 
-### 4. Put the agent to work
+Or read [INSTALL.md](INSTALL.md) yourself: it is the single install path, written for an
+agent to execute. It downloads the two release bundles (`oh-my-computer-use-binaries.zip`
+and `oh-my-computer-use-skill.zip`), enables Windows child sessions (Windows 10/11 Pro or
+higher — Home lacks the RDP hosting the child session needs), unpacks the server and the
+skill manual, registers the MCP server in your agent's config, verifies with
+`cua_up`/`cua_status`/`cua_windows`, and lists the safety briefing you owe the user.
 
-After the client reconnects, the agent sees the 15 `cua_*` tools. Have it `cua_up` the window, then:
+After installing, the agent reads the shipped skill manual (`skill/SKILL.md` +
+`references/`) before touching the sandbox — that manual is the contract for how it
+operates. Once connected, the agent sees the 15 `cua_*` tools; example prompts:
 
 > "Take a screenshot of the desktop" → "wait until Notepad appears" → "click at (960, 540)"
 
@@ -166,6 +149,8 @@ The [release workflow](.github/workflows/release.yml) uses the same [build scrip
 
 ```
 omo-pip/             Source files for the Windows host, MCP bridge, and helpers
+skill/               Agent operating manual (SKILL.md + references); shipped in every release
+INSTALL.md           The single, agent-executable install path
 docs/                Architecture diagram and printable HTML view
 scripts/             PowerShell build script shared with the release workflow
 tools/diagnostics/   Standalone Windows diagnostics
