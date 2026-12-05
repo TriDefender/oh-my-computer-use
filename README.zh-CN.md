@@ -74,16 +74,7 @@
 ```text
 Read https://raw.githubusercontent.com/TriDefender/oh-my-computer-use/main/INSTALL.md and follow the instructions: download the omo-pip MCP server and skill bundles from the latest release, install and register them, verify with cua_up/cua_status/cua_windows, and brief me on what I should know before using it.
 ```
-```
-
-或者自己阅读 [INSTALL.md](INSTALL.md)（英文）：它是唯一安装路径，写给 agent 执行。它会从
-最新 release 下载两个 bundle（`oh-my-computer-use-binaries.zip` 与
-`oh-my-computer-use-skill.zip`），启用 Windows 子会话（需 Windows 10/11 专业版及以上——家庭版
-没有子会话所需的 RDP 主机能力），解压服务器与技能手册，在 Agent 配置中注册 MCP 服务器，用
-`cua_up`/`cua_status`/`cua_windows` 验证，并列出应交代给用户的安全须知。
-
-安装完成后，Agent 在碰沙箱之前会先读随包发布的技能手册（`skill/SKILL.md` + `references/`）——
-那份手册就是它操作方式的契约。连接成功后 Agent 会看到 15 个 `cua_*` 工具；示例指令：
+示例指令（可能需要重启当前程序来加载）：
 
 > 「截图看看桌面」→「等到记事本出现」→「在 (960,540) 点一下」
 
