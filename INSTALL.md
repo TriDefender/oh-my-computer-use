@@ -76,14 +76,12 @@ Get-Content (Join-Path $env:LOCALAPPDATA "omo-pip\child-session.txt")
 # expect: enable_ok=True ... enabled=True
 ```
 
-…or simply open the host window (`omo-pip-keep.exe`), click **Enable**, and accept the
-one UAC prompt. If enabling fails, it needs elevation, or the OS build refuses child
-sessions; stop and tell the user.
+At this point if UAC is needed, inform the user to validate it.
 
 ## 3. Install the skill manual
 
 OpenCode keeps skills in `%USERPROFILE%\.config\opencode\skills\<skill-name>\`. The skill
-name is the directory name, so unpack into a directory named `oh-my-computer-use`:
+name is the directory name, so unpack into a directory named `oh-my-computer-use`s:
 
 ```powershell
 $skillDir = Join-Path $env:USERPROFILE ".config\opencode\skills\oh-my-computer-use"
@@ -114,7 +112,7 @@ OpenCode — add (or merge into) `mcp.servers` in `%USERPROFILE%\.config\opencod
 }
 ```
 
-Other stdio MCP hosts use the same shape, e.g. Claude Desktop-style config:
+Other stdio MCP hosts use the same shape, e.g. Claude Desktop-style config, check your harness's manuals if you're not sure what to do:
 
 ```json
 {
@@ -135,7 +133,7 @@ tools are picked up.
 1. `cua_up` — idempotent; returns `{running, started, status}`.
 2. Poll `cua_status` until `connected:true` (first connect reports `reason:"connecting"`;
    ~10 s).
-   - `reason:"wait_auth_login"` → a **person** must finish Windows sign-in in the pip
+   - `reason:"wait_auth_login"` → the **user** must finish Windows sign-in in the pip
      window. Stop and ask.
 3. `cua_windows` — an idle child session lists exactly three windows: `Shell_TrayWnd`,
    the `Windows 输入体验` CoreWindow, and `Program Manager`.
@@ -149,10 +147,10 @@ exits — the host closes by design). Recover with `cua_up`, then `cua_status`.
 
 ## 6. What the user should know
 
-Brief the user on these points after installing:
+Brief the user on these points before installing:
 
-- **Sandbox, not your desktop.** The agent only ever drives an isolated Windows child
-  session, rendered in the pip window. Your real desktop is untouched.
+- **Isolation of input, not a sandbox.** The agent only ever drives an isolated Windows child
+  session, rendered in the pip window. Your real desktop is untouched, however it runs on the same account as the user and it's not a real sandbox.
 - **Kill switch.** The pip window has a red button. Pressing it cuts AI input (`disarmed`)
   and voids the current input lease; a person must re-arm. The agent also cannot act while
   nobody is signed in to the child session (`wait_auth_login`).
